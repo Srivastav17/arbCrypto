@@ -57,7 +57,7 @@ class WithdrawFees:
         self.binance, self.bybit, self.ts = {}, {}, 0
 
     def refresh(self):
-        if time.time() - self.ts < 3600 and self.binance:
+        if time.time() - self.ts < 600 and self.binance:   # also wallet status - keep it fresh
             return
         try:
             data = get_json(self.s, "https://www.binance.com/bapi/capital/v1/public/capital/getNetworkCoinAll",
@@ -107,6 +107,22 @@ class WithdrawFees:
             est = max(CFG["bybit_withdraw_fee_usd"], min(ref) if ref else 0.0)
             return est, f"bybit {coin} (estimate, no API key)"
         return CFG["withdraw_fee_usd"]["default"], f"{src} {coin} (no fee data - fallback)"
+
+    def route_status(self, coin, src, dst):
+        """'' if `coin` can leave src and arrive at dst (or that cannot be checked), else why not.
+        Bybit's side is only known with a read-only API key. Network names are not matched across exchanges
+        (they differ, e.g. ARBITRUM vs ARBI), so only 'any network open' is checked on each side."""
+        books = {"binance": self.binance, "bybit": self.bybit}
+        s, d = books[src].get(coin), books[dst].get(coin)
+        if s and not any(i["out"] for i in s.values()):
+            return f"{src} {coin} withdrawals off"
+        if d and not any(i["in"] for i in d.values()):
+            return f"{dst} {coin} deposits off"
+        return ""
+
+    def wallet_issue(self, sym, buy_ex, sell_ex):
+        """A trade leaves coin on buy_ex and USDT on sell_ex; rebalancing must move both back."""
+        return self.route_status(sym[:-4], buy_ex, sell_ex) or self.route_status("USDT", sell_ex, buy_ex)
 
     def rebalance(self, sym, direction, price):
         """direction +1: coins piled up on Bybit -> coin Bybit->Binance, USDT Binance->Bybit; -1: the reverse."""
@@ -172,6 +188,26 @@ def rebalance_summary(conn, since=0):
     per_coin = json.loads(get_state(conn, "cross_inventory_summary") or "{}")
     return (paid, sum(c["rebal_pending"] for c in per_coin.values()),
             sum(c["price_pnl"] for c in per_coin.values()))
+
+
+def robustness(conn, days, since=0, top_n=2, big_gap=0.01):
+    """Is the profit broad, or carried by a few flash gaps? And what does it return on the inventory it needs?
+    net_ex_top = clean trades minus the top_n biggest, minus ALL rebalancing (conservative).
+    Capital = 4 x inventory_usd_per_coin for every coin given inventory (it must be pre-funded to catch a gap)."""
+    rows = conn.execute("SELECT net_profit_usd, gross_top FROM cross_opps WHERE ts>=? AND confirmed=1 AND flag=''",
+                        (since,)).fetchall()
+    profits = sorted((r[0] for r in rows), reverse=True)
+    total, top = sum(profits), sum(profits[:top_n])
+    paid, pending, _ = rebalance_summary(conn, since)
+    net = total - paid - pending
+    coins = len(json.loads(get_state(conn, "cross_inventory_summary") or "{}"))
+    capital = coins * 4 * CFG["inventory_usd_per_coin"]
+    return {"top_n": top_n, "net_ex_top": total - top - paid - pending,
+            "top_share": top / total if total > 0 else 0.0,
+            "big_gaps": sum(r[1] >= big_gap for r in rows), "big_gap": big_gap,
+            "big_gaps_per_day": sum(r[1] >= big_gap for r in rows) / days if days >= 1 else None,
+            "coins": coins, "capital": capital,
+            "apr": net / capital * 365 / days if capital and days >= 1 else None}
 
 
 def cap_counts(conn, since=0):
@@ -265,6 +301,9 @@ def main():
                 elif conn.execute("SELECT 1 FROM cross_opps WHERE symbol=? AND buy_ex=? AND flag IN "
                                   "('persistent','repeat') AND ts>?", (sym, buy_ex, t0 - 86400)).fetchone():
                     flag = "repeat"  # same route was a stuck gap in the last 24h - not fresh profit
+                wallet = fees.wallet_issue(sym, buy_ex, sell_ex)
+                if wallet and not flag:
+                    flag = "wallet_closed"   # the gap is real but the coins could not be moved back
                 led = inventory.led
                 led.ensure(sym, mids.get(sym) or (asks[0][0] if asks else 0))
                 led.settle(t0)
@@ -304,8 +343,8 @@ def main():
                                          rb[1], rb[0], rb[2], CFG["rebalance_minutes"])
                         inventory.save()
                         conn.commit()
-                    log.info("TRADE %s buy %s sell %s size=$%.2f (requested $%.0f) net=$%.3f gross=%.2f%% %s",
-                             sym, buy_ex, sell_ex, ex["size"], req["size"], ex["net"], gross * 100, flag)
+                    log.info("TRADE %s buy %s sell %s size=$%.2f (requested $%.0f) net=$%.3f gross=%.2f%% %s %s",
+                             sym, buy_ex, sell_ex, ex["size"], req["size"], ex["net"], gross * 100, flag, wallet)
             conn.commit()
             cycles += 1
             if cycles % 30 == 0:

@@ -116,9 +116,48 @@ def t7_portfolio_identity_with_price_move():
     return f"trade ${ex['net']:.2f} - fees ${cost:.2f} + price P&L ${price_pnl:.2f} = portfolio P&L ${now_v - start_v:.2f}"
 
 
+def t8_wallet_closed_detection():
+    from s2_cross import WithdrawFees
+    f = WithdrawFees()
+    f.binance = {"PORTAL": {"BSC": {"fee": 1, "out": False, "in": True}, "ETH": {"fee": 5, "out": False, "in": True}},
+                 "USDT": {"BSC": {"fee": 0, "out": True, "in": True}}}
+    assert f.wallet_issue("PORTALUSDT", "binance", "bybit") == "binance PORTAL withdrawals off"
+    assert f.wallet_issue("PORTALUSDT", "bybit", "binance") == ""          # deposits to Binance are open
+    assert f.wallet_issue("MAGICUSDT", "binance", "bybit") == ""           # no data -> unknown, never flagged
+    f.bybit = {"USDT": {"BSC": {"fee": 0, "out": False, "in": True}}}      # Bybit side known (API key)
+    assert f.wallet_issue("PORTALUSDT", "bybit", "binance") == "", "USDT only needs to be deposited on Bybit"
+    f.bybit["USDT"]["BSC"]["in"] = False
+    assert f.wallet_issue("PORTALUSDT", "bybit", "binance") == "bybit USDT deposits off"
+    return "withdrawals/deposits off flagged; unknown coins and missing Bybit data are not flagged"
+
+
+def t9_robustness_without_top_trades():
+    import sqlite3
+    from common import SCHEMA
+    from s2_cross import robustness
+    c = sqlite3.connect(":memory:")
+    c.row_factory = sqlite3.Row
+    c.executescript(SCHEMA)
+    for net, gross, flag in ((24.0, 0.047, ""), (8.0, 0.024, ""), (0.5, 0.004, ""), (0.5, 0.003, ""),
+                             (3.0, 0.005, "repeat")):                       # flagged rows never count
+        c.execute("INSERT INTO cross_opps (ts, symbol, net_profit_usd, gross_top, confirmed, flag) "
+                  "VALUES (1, 'X', ?, ?, 1, ?)", (net, gross, flag))
+    c.execute("INSERT INTO cross_rebalances (ts, symbol, moved_usd, cost_usd) VALUES (1, 'X', 1000, 2.0)")
+    c.execute("INSERT INTO state VALUES ('cross_inventory_summary', ?)",
+              ('{"XUSDT": {"rebal_pending": 0, "price_pnl": 0}, "YUSDT": {"rebal_pending": 0, "price_pnl": 0}}',))
+    rb = robustness(c, days=2)
+    assert abs(rb["net_ex_top"] - (1.0 - 2.0)) < 1e-9, rb                  # 33 - 32 - rebalancing 2
+    assert abs(rb["top_share"] - 32 / 33) < 1e-9, rb
+    assert rb["big_gaps"] == 2 and rb["big_gaps_per_day"] == 1.0, rb
+    assert rb["capital"] == 2 * 4 * CROSS["inventory_usd_per_coin"], rb
+    assert abs(rb["apr"] - 31.0 / rb["capital"] * 365 / 2) < 1e-9, rb
+    assert robustness(c, days=0.5)["apr"] is None
+    return f"net without top 2 ${rb['net_ex_top']:.2f}, top share {rb['top_share']:.0%}, APR {rb['apr']:.1%}"
+
+
 TESTS = [t1_500_inventory_caps_2000_opportunity, t2_2000_inventory_allows_2000, t3_insufficient_usdt,
          t4_no_double_spending, t5_rebalancing_moves_inventory, t6_pnl_from_executed_size,
-         t7_portfolio_identity_with_price_move]
+         t7_portfolio_identity_with_price_move, t8_wallet_closed_detection, t9_robustness_without_top_trades]
 
 
 def main():

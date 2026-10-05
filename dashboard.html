@@ -87,7 +87,8 @@ tr:last-child td { border-bottom: none; }
   <section>
     <h3>2 · Cross-exchange gaps (Binance ↔ Bybit)</h3>
     <p>PAPER trades (hypothetical, nothing executed). Only clean, confirmed trades count. Flagged gaps are usually
-      frozen withdrawals or a different token. Every trade is limited by the inventory actually on each exchange:
+      frozen withdrawals or a different token; "wallet_closed" = deposits or withdrawals were off at trade time, so the
+      coins could not be moved back (Binance checked live; Bybit only with a read-only API key). Every trade is limited by the inventory actually on each exchange:
       "Requested" is what the order book alone allowed, "Executed" is what the coin on the sell exchange and the USDT
       on the buy exchange could fund.</p>
     <div class="tablebox" id="t2"></div>
@@ -249,6 +250,12 @@ async function load() {
     ["Trades capped / rejected by inventory", `${c.capped || 0} / ${c.rejected || 0}`],
     ["Gap checks", c.checks], ["Profitable after order book", c.confirmed], ["Flagged (not real)", c.flagged],
     ["Median per trade", usd(c.median_usd, 3)], ["Monthly estimate", monthly(c_net, d.days.s2_cross)],
+    [`Net without top ${c.robust.top_n} trades`, money(c.robust.net_ex_top)],
+    [`Top ${c.robust.top_n} trades' share of profit`, pct(c.robust.top_share, 0)],
+    [`Big gaps (≥${c.robust.big_gap * 100}%) per day`, c.robust.big_gaps_per_day == null
+      ? `${c.robust.big_gaps} so far (rate after 1 day)` : c.robust.big_gaps_per_day.toFixed(1)],
+    ["Capital in inventory", `${usd(c.robust.capital, 0)} <span class="sub">(${c.robust.coins} coins × 4 × $500)</span>`],
+    ["APR on inventory capital", c.robust.apr == null ? "after 1 day" : pct(c.robust.apr, 1)],
     ["Top coins", esc(c.top.map(x => x[0].replace("USDT", "")).join(", ") || "–")]]);
   table("t2", [["Time", r => when(r.ts)], ["Coin", r => esc(r.symbol)],
     ["Route", r => `buy ${esc(r.buy_ex)} → sell ${esc(r.sell_ex)}`], ["Gap", r => pct(r.gross_top), "num"],

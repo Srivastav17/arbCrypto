@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from common import ROOT, db, get_logger, get_state, init_db, strategy_days
 from analysis_s6 import analyse
-from s2_cross import cap_counts, rebalance_summary
+from s2_cross import cap_counts, rebalance_summary, robustness
 from config import DEX as DEX_CFG, FUNDING, USD_INR, XFUND
 
 PORT = 8050
@@ -60,6 +60,7 @@ def summary():
         "rebal_pending": rebalance_summary(c)[1],
         "price_pnl": rebalance_summary(c)[2],
         "capped": cap_counts(c)[0], "rejected": cap_counts(c)[1],
+        "robust": robustness(c, strategy_days(c, "s2_cross")),
         "per_coin": sorted(({"symbol": k, **v} for k, v in
                             json.loads(get_state(c, "cross_inventory_summary") or "{}").items()),
                            key=lambda r: -r["trades"]),

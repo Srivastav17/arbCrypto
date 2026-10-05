@@ -10,7 +10,7 @@ import time
 from collections import Counter
 
 from common import db, get_state, init_db, strategy_days
-from s2_cross import cap_counts, rebalance_summary
+from s2_cross import cap_counts, rebalance_summary, robustness
 from config import FUNDING, USD_INR, XFUND
 
 
@@ -112,12 +112,20 @@ def main():
                       f"rebalancing ${v['rebal_paid'] + v['rebal_pending']:>6.3f}  net ${v['net']:>7.3f}  "
                       f"stock price change ${v['price_pnl']:>8.2f}")
             print(f"  Net (trades - rebalancing): {inr(tot)}  {monthly(tot, strategy_days(c, "s2_cross", since))}")
+            rb = robustness(c, strategy_days(c, "s2_cross", since), since)
+            print(f"  Net without the top {rb['top_n']} trades: {inr(rb['net_ex_top'])}   "
+                  f"(top {rb['top_n']} made {rb['top_share']:.0%} of trade profit)")
+            print(f"  Big gaps (>= {rb['big_gap']:.0%}): {rb['big_gaps']}"
+                  + (f" = {rb['big_gaps_per_day']:.1f} per day" if rb["big_gaps_per_day"] is not None else ""))
+            print(f"  Capital in inventory: {inr(rb['capital'])} ({rb['coins']} coins x 4 balances)"
+                  + (f"   APR on it: {rb['apr']:.1%}" if rb["apr"] is not None else "   APR after 1 day of data"))
             print(f"  Median profit per trade: ${statistics.median(r['net_profit_usd'] for r in clean):.3f}")
             print(f"  Trades by size: {dict(Counter(int(r['size_usd']) for r in clean))}")
             print("  Top coins:", ", ".join(f"{s} ({n})" for s, n in
                                             Counter(r["symbol"] for r in clean).most_common(8)))
         print("  Note: 'suspicious/persistent' gaps are usually frozen deposits/withdrawals or a")
-        print("  different token with the same ticker - not real profit.")
+        print("  different token with the same ticker - not real profit. 'wallet_closed' = deposits or")
+        print("  withdrawals were off at trade time (Binance checked live; Bybit only with an API key).")
 
     # ---------------- 3. Liquidations ----------------
     section("3. DeFi liquidations (Venus, BSC) - who is winning and how much")
