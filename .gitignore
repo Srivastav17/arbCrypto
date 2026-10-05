@@ -1,0 +1,10 @@
+# environment / runtime
+.venv/
+__pycache__/
+*.pyc
+data/
+# secrets - never commit keys or passwords
+*.key
+*.keystore.json
+*.password
+.env

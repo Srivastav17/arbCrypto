@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arbitrage Paper Bot</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --text: #1b1f24; --muted: #667085; --line: #e4e7ec;
+  --accent: #2f6fed; --good: #12805c; --bad: #c4320a; --warn: #b54708;
+  --good-bg: #e7f6ef; --bad-bg: #fdecea; --warn-bg: #fef4e6; --chip: #eef2f6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1115; --panel: #171a21; --text: #e6e8eb; --muted: #98a2b3; --line: #2a2f3a;
+    --accent: #6b9bff; --good: #3ccb8f; --bad: #ff7a59; --warn: #f5a524;
+    --good-bg: #12291f; --bad-bg: #331a14; --warn-bg: #33260f; --chip: #222733;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+.wrap { max-width: 1200px; margin: 0 auto; padding: 20px 16px 48px; }
+header { display: flex; flex-wrap: wrap; gap: 12px; align-items: baseline; justify-content: space-between; }
+h1 { font-size: 22px; margin: 0; }
+.sub { color: var(--muted); font-size: 13px; }
+.pills { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 18px; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+  background: var(--chip); font-size: 12px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--good); }
+.dot.stale { background: var(--bad); }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 14px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+.card h2 { font-size: 13px; margin: 0 0 8px; color: var(--muted); font-weight: 600;
+  text-transform: uppercase; letter-spacing: .04em; }
+.big { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.big small { font-size: 13px; font-weight: 500; color: var(--muted); }
+.kv { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; margin-top: 10px; font-size: 13px; }
+.kv span:nth-child(odd) { color: var(--muted); }
+.kv span:nth-child(even) { text-align: right; font-variant-numeric: tabular-nums; }
+.pos { color: var(--good); } .neg { color: var(--bad); }
+section { margin-top: 22px; }
+section > h3 { font-size: 16px; margin: 0 0 4px; }
+section > p { margin: 0 0 10px; color: var(--muted); font-size: 13px; }
+.tablebox { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { padding: 8px 12px; text-align: left; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--muted); font-weight: 600; font-size: 12px; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+tr:last-child td { border-bottom: none; }
+.empty { padding: 18px; color: var(--muted); text-align: center; }
+.tag { padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 600; }
+.tag.good { background: var(--good-bg); color: var(--good); }
+.tag.bad { background: var(--bad-bg); color: var(--bad); }
+.tag.warn { background: var(--warn-bg); color: var(--warn); }
+.note { margin-top: 26px; padding: 12px 14px; border-radius: 10px; background: var(--chip);
+  color: var(--muted); font-size: 12.5px; }
+.err { color: var(--bad); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Arbitrage Paper Bot</h1>
+      <div class="sub">Live public data · no accounts · no real money</div>
+    </div>
+    <div class="sub" id="meta">Loading…</div>
+  </header>
+  <div class="pills" id="bots"></div>
+
+  <div class="grid">
+    <div class="card"><h2>1 · Funding arbitrage</h2><div class="big" id="k1"></div><div class="kv" id="kv1"></div></div>
+    <div class="card"><h2>2 · Cross-exchange</h2><div class="big" id="k2"></div><div class="kv" id="kv2"></div></div>
+    <div class="card"><h2>3 · Liquidations</h2><div class="big" id="k3"></div><div class="kv" id="kv3"></div></div>
+    <div class="card"><h2>4 · DEX-to-DEX</h2><div class="big" id="k4"></div><div class="kv" id="kv4"></div></div>
+    <div class="card"><h2>5 · Cross-exchange funding</h2><div class="big" id="k5"></div><div class="kv" id="kv5"></div></div>
+    <div class="card"><h2>6 · Intra-block replay</h2><div class="big" id="k6"></div><div class="kv" id="kv6"></div></div>
+    <div class="card"><h2>7 · Paper execution (local fork)</h2><div class="big" id="k7"></div><div class="kv" id="kv7"></div></div>
+  </div>
+
+  <section>
+    <h3>1 · Funding positions</h3>
+    <p>Long spot + short perpetual on the same coin. Earns funding paid by leveraged traders.</p>
+    <div class="tablebox" id="t1"></div>
+  </section>
+  <section>
+    <h3>2 · Cross-exchange gaps (Binance ↔ Bybit)</h3>
+    <p>PAPER trades (hypothetical, nothing executed). Only clean, confirmed trades count. Flagged gaps are usually
+      frozen withdrawals or a different token. Every trade is limited by the inventory actually on each exchange:
+      "Requested" is what the order book alone allowed, "Executed" is what the coin on the sell exchange and the USDT
+      on the buy exchange could fund.</p>
+    <div class="tablebox" id="t2"></div>
+  </section>
+  <section>
+    <h3>2 · Results by coin</h3>
+    <p>Each coin holds $500 of coin + $500 USDT on EACH exchange (4 balances). Net = gross trade profit − rebalancing
+      paid − rebalancing pending (real Binance withdrawal fees; Bybit fees are an estimate unless a read-only Bybit API
+      key is set). Inventory price P&amp;L = gain/loss on the coins held, unhedged. Portfolio P&amp;L = value of all
+      four balances now − value at start = trade profit − rebalancing paid + price P&amp;L.</p>
+    <div class="tablebox" id="t2coin"></div>
+  </section>
+  <section>
+    <h3>3 · Liquidations on Venus (BSC)</h3>
+    <p>Every real liquidation and the bot that won it. This is the whole pie shared by all bots.</p>
+    <div class="tablebox" id="t3"></div>
+  </section>
+  <section>
+    <h3>4 · DEX gaps after fees and gas</h3>
+    <p>Gaps that vanish within a block were most likely taken by faster bots.</p>
+    <div class="tablebox" id="t4"></div>
+  </section>
+
+  <section>
+    <h3>4 · Profit by trade size (every block replayed)</h3>
+    <p>"Blocks with a gap" = blocks that ENDED with at least one route worth the minimum before gas (dust filtered).
+      "Best net" = the best route at that size in any such block, after DEX fees, price impact and gas.</p>
+    <div class="tablebox" id="t4size"></div>
+  </section>
+  <section>
+    <h3>4 · How long gaps stay open (before gas, exact)</h3>
+    <p>Consecutive blocks whose END state still had the gap. Every block is replayed, so this is exact;
+      gaps cut short by a data gap are left out.</p>
+    <div class="tablebox" id="t4life"></div>
+  </section>
+  <section>
+    <h3>6 · Gaps inside blocks (replayed transaction by transaction)</h3>
+    <p>Profitable after fees and gas at the moment they appeared. "Closed after" = how many transactions later
+      someone else took it - this is the window a backrunning bot competes for.</p>
+    <div class="tablebox" id="t6size"></div>
+    <div class="tablebox" id="t6" style="margin-top:12px"></div>
+  </section>
+
+  <section>
+    <h3>6/7 · Is it profitable? Three different numbers</h3>
+    <div class="tablebox" id="tcls"></div>
+  </section>
+  <section>
+    <h3>6/7 · Capture funnel</h3>
+    <p>From detection to realized profit. Everything after "paper" is NOT MEASURED because live execution is disabled -
+      so there is no real capture rate yet.</p>
+    <div class="tablebox" id="tfun"></div>
+  </section>
+  <section>
+    <h3>6/7 · Execution race</h3>
+    <p>How fast gaps close versus how fast we could act. Detection latency = from the block that created the gap to
+      Strategy 6 noticing it; executor latency = from detection to our (fork) transaction.</p>
+    <div class="tablebox" id="trace"></div>
+  </section>
+  <section>
+    <h3>6/7 · Capital needed (from actual opportunity sizes, real AMM maths)</h3>
+    <p>"Value capturable" = theoretical value if every opportunity were won, but each trade capped at the capital shown
+      (using the best fixed size we can afford). Looping a small amount several times in one transaction was verified
+      on a fork to keep ~99.9% of the profit (at 13-23x the gas) - but that looping contract is NOT BUILT.</p>
+    <div class="tablebox" id="tcap"></div>
+  </section>
+  <section>
+    <h3>6/7 · Definitions</h3>
+    <div class="tablebox" id="tdef"></div>
+  </section>
+
+  <section>
+    <h3>7 · Paper execution of strategy 6 opportunities (LOCAL BSC fork, fake funds)</h3>
+    <p>Each opportunity is re-created on a local fork of the block before it (real transactions replayed up to the one
+      that opened the gap) and executed through the ArbExecutor contract. Only EXECUTED rows count as paper profit.
+      This is NOT live trading: it shows whether the predicted trade really executes, not whether we would win the race.</p>
+    <div class="tablebox" id="t7"></div>
+    <div class="tablebox" id="t7r" style="margin-top:12px"></div>
+  </section>
+
+  <section>
+    <h3>5 · Cross-exchange funding: Delta / Binance / Bybit (same coin, opposite sides)</h3>
+    <p>Earns the difference between the two funding rates. Includes 18% GST on Delta fees.
+      Leg move = biggest price move on one side; above ~40% at 2x leverage you would need to move margin.</p>
+    <div class="tablebox" id="t5"></div>
+  </section>
+  <section>
+    <h3>5 · Biggest funding gaps right now</h3>
+    <p>Live scan of every coin listed on two of the three exchanges (rates per 8 hours).</p>
+    <div class="tablebox" id="t5top"></div>
+  </section>
+
+  <div class="note">Monthly estimates appear after one full day of data. Figures exclude Indian tax
+    (30% on gains, 1% TDS, no loss set-off). Run 2–4 weeks before deciding anything.</div>
+</div>
+
+<script>
+let INR = 88;
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const usd = (v, d = 2) => (v < 0 ? "-$" : "$") + Math.abs(v).toLocaleString(undefined, {minimumFractionDigits: d, maximumFractionDigits: d});
+const inr = v => (v < 0 ? "-₹" : "₹") + Math.round(Math.abs(v) * INR).toLocaleString("en-IN");
+const money = v => `<span class="${v > 0 ? "pos" : v < 0 ? "neg" : ""}">${usd(v)}</span>`;
+const pct = (v, d = 2) => (v * 100).toFixed(d) + "%";
+const when = ts => new Date(ts * 1000).toLocaleString([], {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
+const short = a => a ? a.slice(0, 6) + "…" + a.slice(-4) : "";
+const dur = d => d < 1 ? (d * 24).toFixed(1) + " h" : d.toFixed(1) + " days";
+
+function kv(id, pairs) {
+  document.getElementById(id).innerHTML = pairs.map(([k, v]) => `<span>${esc(k)}</span><span>${v}</span>`).join("");
+}
+function table(id, cols, rows, emptyMsg) {
+  const el = document.getElementById(id);
+  if (!rows.length) { el.innerHTML = `<div class="empty">${esc(emptyMsg)}</div>`; return; }
+  el.innerHTML = `<table><thead><tr>${cols.map(c => `<th class="${c[2] || ""}">${esc(c[0])}</th>`).join("")}</tr></thead>
+    <tbody>${rows.map(r => `<tr>${cols.map(c => `<td class="${c[2] || ""}">${c[1](r)}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+}
+function trade5(r) {
+  const base = r.base_ex || "delta";
+  return `${esc(r.delta_side)} ${esc(base)} / ${r.delta_side === "long" ? "short" : "long"} ${esc(r.other_ex)}`;
+}
+function monthly(total, days) {
+  return days >= 1 ? `${inr(total / days * 30)}/mo` : "after 1 day";
+}
+
+async function load() {
+  let d;
+  try {
+    d = await (await fetch("/api/summary", {cache: "no-store"})).json();
+  } catch (e) {
+    document.getElementById("meta").innerHTML = `<span class="err">Cannot reach the bot. Is it running?</span>`;
+    return;
+  }
+  INR = d.usd_inr;
+  document.getElementById("meta").textContent =
+    `Running ${dur(d.run_days)} · updated ${new Date().toLocaleTimeString()}`;
+  document.getElementById("bots").innerHTML = d.bots.map(b =>
+    `<span class="pill"><span class="dot ${b.age_s > 300 ? "stale" : ""}"></span><b>${esc(b.name)}</b> ${esc(b.note)}</span>`).join("");
+
+  const f = d.funding;
+  document.getElementById("k1").innerHTML = `${money(f.pnl_usd)} <small>${inr(f.pnl_usd)}</small>`;
+  kv("kv1", [["Positions open / closed", `${f.open} / ${f.closed}`], ["Funding collected", money(f.funding_usd)],
+    ["Fees paid", usd(f.fees_usd)], ["Paper capital", usd(f.capital, 0)], ["Monthly estimate", monthly(f.pnl_usd, d.days.s1_funding)],
+    ["Worst spike vs short", pct(f.max_up_move, 1)]]);
+  table("t1", [["Opened", r => when(r.opened_at)], ["Exchange", r => esc(r.exchange)], ["Coin", r => esc(r.symbol)],
+    ["Status", r => `<span class="tag ${r.status === "open" ? "good" : "warn"}">${esc(r.status)}</span>`],
+    ["Entry APR", r => pct(r.entry_apr, 1), "num"], ["Funding", r => money(r.funding_usd), "num"],
+    ["P&L", r => money(r.pnl_usd), "num"], ["Note", r => esc(r.note)]],
+    f.positions, "No positions yet: no coin is paying enough funding to beat fees right now.");
+
+  const c = d.cross;
+  const c_net = c.profit_usd - c.rebal_paid - c.rebal_pending;
+  const c_port = c.profit_usd - c.rebal_paid + (c.price_pnl || 0);
+  const c_ready = c.clean === 0 || (c.per_coin || []).length > 0;   // costs not calculated yet -> no headline
+  document.getElementById("k2").innerHTML = c_ready ? `${money(c_net)} <small>PAPER net (hypothetical), ${c.clean} trades</small>`
+    : `<span class="sub">calculating costs…</span>`;
+  kv("kv2", [["Gross trade profit (paper)", money(c.profit_usd)], ["Rebalancing paid", usd(c.rebal_paid)],
+    ["Rebalancing pending", usd(c.rebal_pending)], ["Net: trades − rebalancing", money(c_net)],
+    ["Inventory price P&L (unhedged)", money(c.price_pnl || 0)], ["Net portfolio P&L", money(c_port)],
+    ["Trades capped / rejected by inventory", `${c.capped || 0} / ${c.rejected || 0}`],
+    ["Gap checks", c.checks], ["Profitable after order book", c.confirmed], ["Flagged (not real)", c.flagged],
+    ["Median per trade", usd(c.median_usd, 3)], ["Monthly estimate", monthly(c_net, d.days.s2_cross)],
+    ["Top coins", esc(c.top.map(x => x[0].replace("USDT", "")).join(", ") || "–")]]);
+  table("t2", [["Time", r => when(r.ts)], ["Coin", r => esc(r.symbol)],
+    ["Route", r => `buy ${esc(r.buy_ex)} → sell ${esc(r.sell_ex)}`], ["Gap", r => pct(r.gross_top), "num"],
+    ["Requested", r => usd(r.requested_size_usd ?? r.size_usd, 0), "num"],
+    ["Executed", r => (r.cap_reason || "").includes("rejected") ? `<span class="tag bad">rejected</span>`
+      : (r.cap_reason || "").includes("capped") ? `<span title="${esc(r.cap_reason)}">${usd(r.size_usd, 2)}</span>` : usd(r.size_usd, 0), "num"],
+    ["Net", r => r.flag ? `<s class="sub" title="Not counted: ${esc(r.flag)}">${usd(r.net_profit_usd)}</s>`
+                        : money(r.net_profit_usd), "num"],
+    ["Result", r => r.flag ? `<span class="tag warn">${esc(r.flag)}</span>` :
+      r.confirmed ? `<span class="tag good">trade</span>` : `<span class="tag bad">gone</span>`]],
+    c.recent, "No gaps bigger than fees yet.");
+
+  table("t2coin", [["Coin", r => esc(r.symbol)], ["Trades", r => r.trades, "num"],
+    ["Trade profit", r => money(r.trade_profit), "num"], ["Rebalancing paid", r => usd(r.rebal_paid, 3), "num"],
+    ["Pending", r => usd(r.rebal_pending, 3), "num"], ["Net", r => money(r.net), "num"],
+    ["Inventory price P&L", r => money(r.price_pnl), "num"],
+    ["Portfolio P&L", r => r.portfolio_pnl == null ? "–" : money(r.portfolio_pnl), "num"],
+    ["Capped / rejected", r => `${r.capped || 0} / ${r.rejected || 0}`, "num"],
+    ["Next rebalance", r => `<span class="sub">${esc(r.pending_detail || "–")}</span>`]],
+    c.per_coin || [], "No trades yet.");
+
+  const l = d.liq;
+  document.getElementById("k3").innerHTML = `${l.count} <small>liquidations seen</small>`;
+  kv("kv3", [["Debt repaid", usd(l.repay_usd, 0)], ["Bonus to bots (est.)", money(l.bonus_usd)],
+    ["Gas they paid", usd(l.gas_usd)], ["Different winning bots", l.bots],
+    ["Top bot's share", l.count ? pct(l.top[0][1] / l.count, 0) : "–"], ["Pie per month", monthly(l.bonus_usd - l.gas_usd, d.days.s3_liquidation)]]);
+  table("t3", [["Time", r => when(r.ts)], ["Repaid", r => esc(r.repay_market)], ["Seized", r => esc(r.collateral_market)],
+    ["Debt", r => usd(r.repay_usd), "num"], ["Bonus", r => money(r.est_net_bonus_usd), "num"],
+    ["Gas", r => usd(r.gas_cost_usd, 3), "num"],
+    ["Winner", r => `<a href="https://bscscan.com/tx/${esc(r.tx_hash)}" target="_blank" rel="noopener">${esc(short(r.tx_from))}</a>`]],
+    l.recent, "None yet. Liquidations cluster around sharp price drops.");
+
+  const x = d.dex;
+  document.getElementById("k4").innerHTML = `${x.gaps} <small>gaps after gas</small>`;
+  kv("kv4", [["Gone within 1 block", x.gaps ? pct(x.one_block / x.gaps, 0) : "–"], ["If we won all", money(x.total_net_usd)],
+    ["Median gap", usd(x.median_net_usd, 3)], ["Monthly ceiling", monthly(x.total_net_usd, d.days.s4_dex)],
+    ["Block coverage", (() => { const ok = (x.coverage || []).find(r => r.status === "ok")?.blocks || 0;
+        const all = (x.coverage || []).reduce((a, r) => a + r.blocks, 0);
+        return all ? `${pct(ok / all, 1)} of ${all.toLocaleString()} blocks` : "–"; })()],
+    ["Dust filter", `gaps ≥ ${usd(x.min_gross || 0, 3)} before gas`]]);
+  table("t4", [["Time", r => when(r.first_ts)], ["Route", r => esc(r.route)], ["Blocks open", r => r.blocks_open, "num"],
+    ["Trade size", r => usd(r.best_input_usd, 0), "num"], ["Profit", r => usd(r.best_profit_usd, 3), "num"],
+    ["Gas", r => usd(r.gas_usd, 3), "num"], ["Net", r => money(r.best_net_usd), "num"]],
+    x.recent, "No gaps profitable after fees and gas yet.");
+
+  table("t4size", [["Trade size", r => "₹" + Number(r.size_inr).toLocaleString("en-IN")],
+    ["Blocks with a gap", r => r.blocks, "num"], ["Profitable after gas", r => r.profitable, "num"],
+    ["Best net", r => money(r.best), "num"]], x.sizes || [], "Collecting data.");
+  table("t4life", [["Gap lifetime", r => esc(r.bucket)], ["Gaps", r => r.n, "num"],
+    ["Biggest (before gas)", r => usd(r.best_gross, 4), "num"]], x.lifetime || [], "Collecting data.");
+
+  const q = d.intra, A = d.analysis;
+  document.getElementById("k6").innerHTML = `${A.unique} <small>unique opportunities (${A.raw_routes} raw routes)</small>`;
+  kv("kv6", [["THEORETICAL value (best route each)", money(A.theoretical_usd)],
+    ["Median opportunity", usd(A.median_unique_usd, 3)], ["Top 2 opportunities' share", pct(A.top2_share, 0)],
+    ["Closed in same block", A.unique ? pct(A.race.same_block / A.unique, 0) : "–"],
+    ["Taken by the very next tx", A.unique ? pct(A.race.next_tx / A.unique, 0) : "–"],
+    ["Theoretical monthly ceiling", monthly(A.theoretical_usd, d.days.s6_intrablock)],
+    ["Replay", esc(q.scanner.split(",").slice(1).join(",") || "–")]]);
+  const sz = Object.entries(q.sizes || {}).map(([k, v]) => ({size: k, ...v})).sort((a, b) => a.size - b.size);
+  table("t6size", [["Trade size", r => "₹" + Number(r.size).toLocaleString("en-IN")],
+    ["Gaps profitable at this size", r => r.profitable, "num"], ["Best net", r => money(r.best), "num"]],
+    sz, "No profitable intra-block gaps yet.");
+  table("t6", [["Block", r => r.block], ["After tx", r => r.tx_index, "num"], ["Route", r => esc(r.route)],
+    ["Best size", r => usd(r.input_usd, 0), "num"], ["Net", r => money(r.net_usd), "num"],
+    ["Closed after", r => r.txs_open == null ? "–" : `${r.txs_open} tx`, "num"], ["Outcome", r => esc(r.outcome)],
+    ["Tx", r => `<a href="https://bscscan.com/tx/${esc(r.tx_hash)}" target="_blank" rel="noopener">view</a>`]],
+    q.recent, "No profitable intra-block gaps yet.");
+
+  const fmtS = v => v == null ? "–" : `${v.toFixed(1)} s`;
+  table("tcls", [["Class", r => `<b>${esc(r[0])}</b>`], ["Value", r => r[1] == null ? "NOT MEASURED" : money(r[1]), "num"],
+    ["What it means", r => `<span class="sub">${esc(r[2])}</span>`]], [
+    ["THEORETICAL OPPORTUNITY", A.theoretical_usd, `${A.unique} unique gaps Strategy 6 saw - only if we had been first every time`],
+    ["PAPER PROFIT", A.paper_profit_usd, `${A.paper_executed} trades executed on a LOCAL fork with fake funds and no competitor (predicted ${usd(A.paper_pred_usd)})`],
+    ["REALIZED PROFIT", null, "real BSC transactions - none sent (live execution disabled). Only this can prove profitability."]], "–");
+  table("tfun", [["Stage", r => esc(r[0])], ["Count", r => r[1] == null ? "–" : r[1], "num"],
+    ["Status", r => `<span class="tag ${r[2] === "measured" ? "good" : "warn"}">${esc(r[2])}</span>`]], A.funnel, "–");
+  const L = A.latency;
+  table("trace", [["Metric", r => esc(r[0])], ["Value", r => r[1]]], [
+    ["Gap closed in the same block", A.unique ? pct(A.race.same_block / A.unique, 0) : "–"],
+    ["Gap taken by the very next transaction", A.unique ? pct(A.race.next_tx / A.unique, 0) : "–"],
+    ["Median transactions until someone closed it", A.race.median_txs_open ?? "–"],
+    ["Median blocks the gap stayed open", A.race.median_blocks_open ?? "–"],
+    ["Detection latency (median / 90%)", `${fmtS(L.detect_p50)} / ${fmtS(L.detect_p90)}`],
+    ["Queue wait before the executor (median / 90%)", `${fmtS(L.queue_p50)} / ${fmtS(L.queue_p90)}`],
+    ["Executor latency, detection -> fork tx (median / 90%)", `${fmtS(L.exec_p50)} / ${fmtS(L.exec_p90)}`],
+    ["Submission latency to BSC", "NOT MEASURED (no live submission)"],
+    ["Gaps still open when we could have acted (real time)", A.survived == null ? "–" : `${A.survived} of ${A.unique}`],
+    ["Did the gap survive until our paper trade?", "Yes by construction - the fork is rebuilt at the gap, with no competitor"]], "–");
+  table("tcap", [["Capital per trade", r => r.cap_inr == null ? "Unlimited (optimal size)" : `₹${r.cap_inr.toLocaleString("en-IN")} ($${r.cap_usd.toFixed(0)})`],
+    ["Opportunities whose optimal size fits", r => A.unique ? `${r.fits} (${pct(r.fits / A.unique, 0)})` : "–", "num"],
+    ["Value capturable (theoretical)", r => money(r.value), "num"]], A.ladder, "–");
+  table("tdef", [["Term", r => `<b>${esc(r[0])}</b>`], ["Meaning", r => esc(r[1])]], [
+    ["Atomic execution", "No open position: both swaps execute atomically within one transaction. It still takes time to submit, wait for inclusion in a block (~0.45 s blocks) and execute - it is not 'zero seconds'."],
+    ["Price risk", "No residual inventory/holding risk (nothing is held after the transaction). But there IS execution risk: slippage, being ordered behind a competitor (MEV/ordering), the gap closing before inclusion, and paying gas for a reverted attempt."],
+    ["Flash loans", "NOT BUILT - future option. No flash-loan economics are included in any number on this page."],
+    ["Looping", "Verified on a fork (25 small round trips kept 99.90-100% of one large trade's profit, at 13-23x the gas). NOT BUILT in the contract."],
+    ["Optimal trade size percentiles", `50%: ${usd(A.size_p50 || 0, 0)}  ·  90%: ${usd(A.size_p90 || 0, 0)}  ·  99%: ${usd(A.size_p99 || 0, 0)}`]], "–");
+
+  const pp = d.paper;
+  document.getElementById("k7").innerHTML = `${money(pp.actual_total)} <small>PAPER profit (not realized), ${pp.executed} executed</small>`;
+  kv("kv7", [["Opportunities received", pp.detected], ["Attempted on fork", pp.attempted],
+    ["Executed / reverted", `${pp.executed} / ${pp.reverted}`], ["State not reproducible", pp.not_reproducible],
+    ["Predicted net (executed)", money(pp.pred_total)], ["Actual paper net", money(pp.actual_total)],
+    ["Median paper net", usd(pp.median_net, 4)], ["Median gas", Math.round(pp.median_gas).toLocaleString()]]);
+  table("t7", [["Time", r => when(r.ts)], ["Pair", r => esc(r.pair)], ["Buy DEX", r => esc(r.buy_dex)],
+    ["Sell DEX", r => esc(r.sell_dex)], ["Input", r => usd(r.amount_in_usd, 2), "num"],
+    ["Predicted net", r => money(r.pred_net_usd), "num"],
+    ["Actual net", r => r.actual_net_usd == null ? "–" : money(r.actual_net_usd), "num"],
+    ["Gas", r => r.gas_used ? Number(r.gas_used).toLocaleString() : "–", "num"],
+    ["Status", r => `<span class="tag ${r.status === "EXECUTED" ? "good" : r.status === "REVERTED" ? "bad" : "warn"}"
+      title="${esc(r.reason || "")}">${esc(r.status)}</span>`], ["Reason", r => `<span class="sub">${esc((r.reason || "").slice(0, 70))}</span>`]],
+    pp.recent, "Waiting for the first strategy 6 opportunity.");
+  table("t7r", [["Not executed because", r => esc(r[0])], ["Count", r => r[1], "num"]], pp.reasons, "–");
+
+  const z = d.xfund;
+  document.getElementById("k5").innerHTML = `${money(z.pnl_usd)} <small>${inr(z.pnl_usd)}</small>`;
+  kv("kv5", [["Positions open / closed", `${z.open} / ${z.closed}`], ["Funding collected (est.)", money(z.funding_usd)],
+    ["Fees paid (incl. GST)", usd(z.fees_usd)], ["Paper capital", usd(z.capital, 0)],
+    ["Monthly estimate", monthly(z.pnl_usd, d.days.s5_delta_funding)], ["Worst leg move", pct(z.max_leg_move, 1)]]);
+  table("t5", [["Opened", r => when(r.opened_at)], ["Coin", r => esc(r.coin)],
+    ["Trade", r => trade5(r)],
+    ["Status", r => `<span class="tag ${r.status === "open" ? "good" : "warn"}">${esc(r.status)}</span>`],
+    ["Entry gap", r => pct(r.entry_apr, 0) + " APR", "num"], ["Gap now", r => pct(r.cur_apr || 0, 0) + " APR", "num"],
+    ["Funding", r => money(r.funding_usd), "num"], ["Leg move", r => pct(r.max_leg_move, 1), "num"],
+    ["P&L", r => money(r.pnl_usd), "num"], ["Note", r => esc(r.close_reason || "")]],
+    z.positions, "No positions yet.");
+  table("t5top", [["Coin", r => esc(r.coin)], ["Trade", r => trade5(r)],
+    ["Leg 1 rate", r => (r.delta_rate_8h * 100).toFixed(4) + "%", "num"], ["Leg 2 rate", r => (r.other_rate_8h * 100).toFixed(4) + "%", "num"],
+    ["Gap", r => pct(r.apr, 0) + " APR", "num"], ["Edge after costs (1 wk)", r => pct(r.edge, 2), "num"],
+    ["Leg 1 24h volume", r => usd(r.delta_vol, 0), "num"],
+    ["Confirmed", r => (r.scans || 0) >= 15 ? '<span class="tag good">15+ min</span>' : `${r.scans || 0}/15 min`],
+    ["Tradable", r => (r.price_diff || 0) > 0.003 ? `<span class="tag warn">price diff ${pct(r.price_diff, 2)}</span>` : '<span class="tag good">yes</span>']],
+    z.top, "Waiting for first scan.");
+}
+load();
+setInterval(load, 15000);
+</script>
+</body>
+</html>
