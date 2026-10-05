@@ -1,4 +1,4 @@
-"""Compile paper/contracts/*.sol -> ArbExecutor.json (+ TestSwapper.json for the test suite)."""
+"""Compile paper/contracts/*.sol -> ArbExecutor.json, ArbExecutorV2.json (+ TestSwapper.json for the test suite)."""
 import json
 import pathlib
 
@@ -15,7 +15,8 @@ out = solcx.compile_standard({
 }, solc_version="0.8.24", base_path=str(HERE), allow_paths=[str(HERE)])
 for e in out.get("errors", []):
     print(e["severity"], e["formattedMessage"][:300])
-for file, name in (("ArbExecutor.sol", "ArbExecutor"), ("TestSwapper.sol", "TestSwapper")):
+for file, name in (("ArbExecutor.sol", "ArbExecutor"), ("ArbExecutorV2.sol", "ArbExecutorV2"),
+                   ("TestSwapper.sol", "TestSwapper"), ("TestProxyBid.sol", "TestProxyBid")):
     c = out["contracts"][file][name]
     art = {"abi": c["abi"], "bytecode": "0x" + c["evm"]["bytecode"]["object"],
            "compiler": "solc 0.8.24, optimizer 200 runs, evm paris"}

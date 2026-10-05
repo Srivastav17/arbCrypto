@@ -1,0 +1,63 @@
+{
+ "abi": [
+  {
+   "inputs": [],
+   "name": "lastCfg",
+   "outputs": [
+    {
+     "internalType": "uint256",
+     "name": "",
+     "type": "uint256"
+    }
+   ],
+   "stateMutability": "view",
+   "type": "function"
+  },
+  {
+   "inputs": [],
+   "name": "lastRefund",
+   "outputs": [
+    {
+     "internalType": "address",
+     "name": "",
+     "type": "address"
+    }
+   ],
+   "stateMutability": "view",
+   "type": "function"
+  },
+  {
+   "inputs": [
+    {
+     "internalType": "address",
+     "name": "refundAddress",
+     "type": "address"
+    },
+    {
+     "internalType": "uint256",
+     "name": "refundCfg",
+     "type": "uint256"
+    }
+   ],
+   "name": "proxyBid",
+   "outputs": [],
+   "stateMutability": "payable",
+   "type": "function"
+  },
+  {
+   "inputs": [],
+   "name": "total",
+   "outputs": [
+    {
+     "internalType": "uint256",
+     "name": "",
+     "type": "uint256"
+    }
+   ],
+   "stateMutability": "view",
+   "type": "function"
+  }
+ ],
+ "bytecode": "0x608060405234801561001057600080fd5b506101e6806100206000396000f3fe60806040526004361061003f5760003560e01c80632ddbd13a1461004457806348a108ad1461006d57806391012e1214610083578063bd69ffca146100bb575b600080fd5b34801561005057600080fd5b5061005a60025481565b6040519081526020015b60405180910390f35b34801561007957600080fd5b5061005a60015481565b34801561008f57600080fd5b506000546100a3906001600160a01b031681565b6040516001600160a01b039091168152602001610064565b6100ce6100c9366004610151565b6100d0565b005b600034116101165760405162461bcd60e51b815260206004820152600f60248201526e0626964206d757374206265203e203608c1b604482015260640160405180910390fd5b600080546001600160a01b0319166001600160a01b038416178155600182905560028054349290610148908490610189565b90915550505050565b6000806040838503121561016457600080fd5b82356001600160a01b038116811461017b57600080fd5b946020939093013593505050565b808201808211156101aa57634e487b7160e01b600052601160045260246000fd5b9291505056fea2646970667358221220d61c86bed3af2613a1ffac31801d41485de6fc133e08d2ebc396d917f182150f64736f6c63430008180033",
+ "compiler": "solc 0.8.24, optimizer 200 runs, evm paris"
+}

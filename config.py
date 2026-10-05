@@ -63,6 +63,38 @@ PAPER = {
     "max_queue": 50,
 }
 
+# ---------- Real-money execution of strategy 6 (live/) - OFF unless every switch below allows it ----------
+# TRADING_MODE: PAPER  = live/ does nothing (the paper executor above still runs)
+#               SHADOW = every opportunity goes through the full risk gate, a real transaction is built and signed,
+#                        and the decision is recorded - NOTHING is sent
+#               LIVE   = a trade that passes every check is sent as a bundle to the configured block builders
+# LIVE also needs TRADING_ENABLED=true, no kill file, a deployed contract, the executor keystore and a builder.
+TRADING = {
+    "mode": os.environ.get("TRADING_MODE", "PAPER").upper(),
+    "enabled": os.environ.get("TRADING_ENABLED", "false").lower() == "true",
+    "max_trade_usd": float(os.environ.get("MAX_TRADE_USD", 500)),
+    "min_net_profit_usd": float(os.environ.get("MIN_NET_PROFIT_USD", 0.50)),   # after gas AND the builder bid
+    "max_daily_loss_usd": float(os.environ.get("MAX_DAILY_LOSS_USD", 50)),
+    "max_gas_usd": float(os.environ.get("MAX_GAS_USD", 1.0)),
+    "builder_bid_share": float(os.environ.get("BUILDER_BID_SHARE", 0.5)),   # share of gross profit offered to the builder
+    "max_consecutive_failures": 5,     # this many sent-but-not-landed-as-expected in a row -> kill switch
+    "max_opportunity_age_s": 1.0,      # older opportunities are never sent
+    "deadline_blocks": 1,              # contract reverts if the trade lands later than this many blocks ahead
+    "kill_file": os.environ.get("KILL_FILE", os.path.join(os.path.dirname(__file__), "data", "KILL")),
+    "contract": os.environ.get("ARB_CONTRACT", ""),                 # deployed ArbExecutorV2 address
+    "keystore": os.environ.get("EXECUTOR_KEYSTORE", ""),            # encrypted JSON keystore of the hot key
+    "keystore_password_file": os.environ.get("EXECUTOR_PASSWORD_FILE", ""),
+    "builders": [u for u in os.environ.get("BUILDER_URLS", "").split(",") if u],   # "blockrazor=https://jp-bscscutum.blockrazor.xyz"
+    "builder_token": os.environ.get("BLOCKRAZOR_TOKEN", ""),
+    "chain_id": 56,
+    # real-time detection (live/stream.py)
+    "bsc_wss": os.environ.get("BSC_WSS", ""),                        # paid WebSocket RPC for pool logs
+    "stream_url": os.environ.get("BLOCKRAZOR_STREAM_URL", ""),       # e.g. https://jp-bscscutum.blockrazor.xyz/stream
+    "stream_token": os.environ.get("BLOCKRAZOR_TOKEN", ""),
+    "gas_price_gwei": float(os.environ.get("GAS_PRICE_GWEI", 0.1)),   # BlockRazor: bundle avg must be >= 0.1 gwei
+    "max_bid_bnb": float(os.environ.get("MAX_BID_BNB", 0.01)),       # per-trade bid cap (the contract has its own)
+}
+
 # ---------- 6. Intra-block replay of DEX swaps (BSC) ----------
 INTRA = {
     "window_seconds": 12,              # replay the chain in ~12 s windows (fast enough for fork state)

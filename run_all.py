@@ -24,6 +24,12 @@ STRATEGIES = {
     "s5": s5_delta_funding.main,
 }
 log = get_logger("runner")
+SINKS = []   # executors that receive every Strategy 6 opportunity (each gets its own copy)
+
+
+def fan_out(opp):
+    for submit in SINKS:
+        submit(dict(opp))
 
 
 def supervise(name, fn):
@@ -53,19 +59,39 @@ def start_paper_executor():
     if not (os.path.exists(PAPER["anvil"]) or shutil.which("anvil")):
         log.info("paper executor not started: anvil (Foundry) not installed")
         return
-    s4_dex.ON_DETECT = ex.submit
+    SINKS.append(ex.submit)
     threading.Thread(target=supervise, args=("paper", ex.main), daemon=True).start()
     log.info("paper executor started (local fork only)")
 
 
+def start_live_executor():
+    """Shadow / live execution (live/). Not started in PAPER mode; sends nothing unless every switch allows it."""
+    from config import TRADING
+    if TRADING["mode"] not in ("SHADOW", "LIVE"):
+        log.info("live executor off (TRADING_MODE=%s)", TRADING["mode"])
+        return
+    from live.executor import LiveExecutor
+    ex = LiveExecutor()
+    SINKS.append(ex.submit)
+    threading.Thread(target=supervise, args=("live", ex.main), daemon=True).start()
+    if TRADING["bsc_wss"] and TRADING["stream_url"] and TRADING["stream_token"]:   # real-time backrun detection
+        from live import stream
+        threading.Thread(target=supervise, args=("stream", lambda: stream.run(ex.submit)), daemon=True).start()
+    else:
+        log.info("real-time stream off (needs BSC_WSS, BLOCKRAZOR_STREAM_URL, BLOCKRAZOR_TOKEN)")
+    log.info("live executor started in %s mode (TRADING_ENABLED=%s)", TRADING["mode"], TRADING["enabled"])
+
+
 def main():
     init_db()
+    s4_dex.ON_DETECT = fan_out
     chosen = sys.argv[1:] or list(STRATEGIES)
     for name in chosen:
         threading.Thread(target=supervise, args=(name, STRATEGIES[name]), daemon=True, name=name).start()
         log.info("started %s", name)
     threading.Thread(target=supervise, args=("dashboard", dashboard.main), daemon=True).start()
     start_paper_executor()
+    start_live_executor()
     try:
         while True:
             time.sleep(1)

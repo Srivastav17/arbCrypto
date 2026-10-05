@@ -1,0 +1,169 @@
+"""Real-time backrun detection: pending trades (BlockRazor private stream) applied to live pool state.
+
+  PoolTracker   - every tracked pool's state at the chain head, kept current by a WebSocket log subscription
+                  (eth_subscribe "logs"); fully re-read from the chain every `resync_s` so a missed event cannot drift.
+  stream_bundles- BlockRazor private-mempool stream (SSE). Each pending bundle carries its transactions' event LOGS
+                  as they will execute, so the pools' post-trade state comes from the same Sync/Swap events the
+                  replay engine already uses - no simulation needed.
+  Backrunner    - for each pending bundle that touches our pools: copy the head state, apply the bundle's logs, run
+                  the engine's own gap maths (s4_dex.evaluate) and hand profitable gaps to the executor, together with
+                  the bundle hash (the backrun target) and the auction parameters.
+
+Nothing here sends anything; the executor (live/executor.py) and its risk gate decide.
+"""
+import json
+import threading
+import time
+
+import requests
+import websocket
+
+from common import Rpc, get_logger
+from config import BSC_RPC_CALLS, DEX, TRADING as CFG
+import s4_dex as s4
+
+log = get_logger("live_stream")
+TOPICS = [s4.SYNC, s4.UNI_SWAP, s4.PCS_SWAP, s4.MINT, s4.BURN]
+
+
+class PoolTracker:
+    def __init__(self, wss_url, rpc=None, resync_s=30):
+        self.wss_url, self.resync_s = wss_url, resync_s
+        self.rpc = rpc or Rpc(BSC_RPC_CALLS)
+        self.pools = s4.shared_pools(self.rpc)
+        self.index = {p["pair"].lower(): i for i, p in enumerate(self.pools.pools)}
+        self.pair_of = [tuple(sorted((p["t0"], p["t1"]))) for p in self.pools.pools]
+        self.lock = threading.RLock()
+        self.states, self.head, self.synced_at, self.events = None, 0, 0, 0
+        self.gas_usd = 0.0
+
+    def resync(self):
+        url = self.rpc.url
+        head = int(self.rpc.call("eth_blockNumber", [], url=url), 16)
+        states = self.pools.reserves(hex(head), url)
+        with self.lock:
+            s4.refresh_ticks(self.pools, states, hex(head), url, force=not self.pools.ticks)
+            self.states, self.head, self.synced_at = states, head, time.time()
+            px = s4.usd_prices(self.pools, states)
+            self.gas_usd = DEX["gas_units"] * CFG["gas_price_gwei"] * 1e-9 * px.get("WBNB", 0)
+
+    def on_log(self, lg):
+        if lg.get("removed"):              # chain reorg: the state is no longer trustworthy
+            self.synced_at = 0
+            return
+        k = self.index.get(lg["address"].lower())
+        with self.lock:
+            if k is None or self.states is None or self.states[k] is None:
+                return
+            s4.apply_log(self.pools, k, lg, self.states)
+            self.head = max(self.head, int(lg["blockNumber"], 16))
+            self.events += 1
+
+    def run(self):
+        """Blocking: subscribe, apply every log, resync periodically; reconnect on any failure."""
+        while True:
+            try:
+                self.resync()
+                ws = websocket.create_connection(self.wss_url, timeout=30)
+                ws.send(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "eth_subscribe",
+                                    "params": ["logs", {"address": list(self.index), "topics": [TOPICS]}]}))
+                ack = json.loads(ws.recv())
+                if "error" in ack:
+                    raise RuntimeError(f"subscription refused: {ack['error']}")
+                log.info("tracking %d pools in real time from block %d", len(self.index), self.head)
+                while True:
+                    msg = json.loads(ws.recv())
+                    if msg.get("method") == "eth_subscription":
+                        self.on_log(msg["params"]["result"])
+                    if time.time() - self.synced_at > self.resync_s:
+                        self.resync()
+            except Exception as e:
+                log.warning("pool tracker: %s - reconnecting", e)
+                time.sleep(2)
+
+    def snapshot(self):
+        with self.lock:
+            return [dict(s) if s else None for s in self.states], self.head
+
+
+def stream_bundles(url, token):
+    """Yield pending bundles from the BlockRazor private-mempool SSE stream forever (reconnects)."""
+    while True:
+        try:
+            with requests.get(url, headers={"Authorization": f"Bearer {token}"}, stream=True, timeout=(10, 60)) as r:
+                r.raise_for_status()
+                log.info("private stream connected: %s", url)
+                for line in r.iter_lines(decode_unicode=True):
+                    if line and line.startswith("data:"):
+                        try:
+                            yield json.loads(line[5:].strip())
+                        except ValueError:
+                            continue
+        except Exception as e:
+            log.warning("private stream: %s - reconnecting", e)
+            time.sleep(2)
+
+
+class Backrunner:
+    """Pending bundle -> backrun opportunities (same dict shape as Strategy 6, plus target/auction fields)."""
+
+    def __init__(self, tracker, submit, endpoint):
+        self.t, self.submit, self.endpoint = tracker, submit, endpoint
+        self.stats = {"bundles": 0, "touching": 0, "opps": 0, "skipped_liquidity": 0}
+
+    def on_bundle(self, b):
+        self.stats["bundles"] += 1
+        t = self.t
+        logs = [lg for tx in b.get("txs", []) for lg in (tx.get("logs") or [])
+                if lg.get("address", "").lower() in t.index and lg.get("topics")]
+        if not logs:
+            return []
+        self.stats["touching"] += 1
+        if any(lg["topics"][0] in (s4.MINT, s4.BURN) for lg in logs):
+            self.stats["skipped_liquidity"] += 1     # would change the shared tick maps; rare for swaps
+            return []
+        with t.lock:                                  # tick maps must not change while we price
+            if t.states is None:
+                return []
+            states = [dict(s) if s else None for s in t.states]
+            touched = set()
+            for lg in logs:
+                k = t.index[lg["address"].lower()]
+                if states[k] is None:
+                    continue
+                s4.apply_log(t.pools, k, dict(lg, blockNumber=hex(b.get("nextBlockNumber", t.head + 1))), states)
+                touched.add(t.pair_of[k])
+            px = s4.usd_prices(t.pools, states)
+            gaps = s4.evaluate(t.pools, states, px, t.gas_usd, touched) if touched and "WBNB" in px else {}
+        out, now = [], time.time()
+        for pair, lst in gaps.items():
+            best = max((g for g in lst if g["net_usd"] > 0), key=lambda g: g["net_usd"], default=None)
+            if best is None:
+                continue
+            nxt = int(b.get("nextBlockNumber") or t.head + 1)
+            opp = {"block": nxt - 1, "tx_index": None, "tx_hash": b.get("hash"), "gap": best, "detected_at": now,
+                   "target_block": nxt, "max_block": int(b.get("maxBlockNumber") or nxt),
+                   "trigger": {"hash": b.get("hash"), "endpoint": self.endpoint,
+                               "proxy_bid": b.get("proxyBidContract"), "refund_address": b.get("refundAddress"),
+                               "refund_cfg": int(b.get("refundCfg") or 0)}}
+            out.append(opp)
+            self.stats["opps"] += 1
+            self.submit(opp)
+        return out
+
+
+def run(submit):
+    """Start tracker + stream (configured by BSC_WSS, BLOCKRAZOR_STREAM_URL, BLOCKRAZOR_TOKEN)."""
+    if not (CFG["bsc_wss"] and CFG["stream_url"] and CFG["stream_token"]):
+        log.info("real-time stream off (needs BSC_WSS, BLOCKRAZOR_STREAM_URL, BLOCKRAZOR_TOKEN)")
+        return
+    tracker = PoolTracker(CFG["bsc_wss"])
+    threading.Thread(target=tracker.run, daemon=True, name="pool_tracker").start()
+    while tracker.states is None:
+        time.sleep(0.5)
+    br = Backrunner(tracker, submit, CFG["stream_url"].rsplit("/stream", 1)[0])
+    for bundle in stream_bundles(CFG["stream_url"], CFG["stream_token"]):
+        try:
+            br.on_bundle(bundle)
+        except Exception as e:
+            log.warning("bundle %s: %s", bundle.get("hash"), e)
