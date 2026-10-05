@@ -155,9 +155,48 @@ def t9_robustness_without_top_trades():
     return f"net without top 2 ${rb['net_ex_top']:.2f}, top share {rb['top_share']:.0%}, APR {rb['apr']:.1%}"
 
 
+def t10_undo_after_rebalance_never_negative():
+    led = ledger(500)
+    usdt, coin = led.available("XUSDT", "bybit", "binance")
+    _, ex, _ = inv.choose_size(ASKS, BIDS, FEE, FEE, usdt, coin, sizes=[500])
+    delta = led.apply_trade("XUSDT", "bybit", "binance", ex)
+    led.rebalance("XUSDT", 1.0, StubFees(0.30), now=0)           # moves half of the extra USDT away
+    led.undo("XUSDT", delta)                                     # the trade is later flagged 'persistent'
+    st = led.s["XUSDT"]
+    low = min(st["bal"][e][a] for e in inv.EXCH for a in ("coin", "usdt"))
+    assert low >= 0, f"negative balance after undo: {st['bal']}"
+    now_v, _ = led.portfolio("XUSDT", 1.0)
+    assert abs(now_v - (2000 - 0.60)) < 0.01, now_v                # only the two rebalance fees are gone
+    return f"lowest balance after undo {low:.2f} (was negative before the fix); total value {now_v:.2f}"
+
+
+def t11_pending_cost_ignores_paid_transit():
+    led = ledger(500)
+    usdt, coin = led.available("XUSDT", "bybit", "binance")
+    _, ex, _ = inv.choose_size(ASKS, BIDS, FEE, FEE, usdt, coin, sizes=[500])
+    led.apply_trade("XUSDT", "bybit", "binance", ex)
+    before = led.imbalance_share("XUSDT", 1.0)
+    led.rebalance("XUSDT", 1.0, StubFees(0.30), now=0)
+    after = led.imbalance_share("XUSDT", 1.0)                    # still in transit
+    assert before > 0.4 and after < 0.01, (before, after)
+    return f"imbalance {before:.2f} before rebalance -> {after:.3f} while in transit (fee not charged twice)"
+
+
+def t12_network_aliases():
+    from s2_cross import WithdrawFees, network
+    assert network("ARBI") == network("ARBITRUM") == "ARBITRUM" and network("bep20") == "BSC"
+    f = WithdrawFees()
+    f.binance = {"X": {"ARBITRUM": {"fee": 0.1, "out": True, "in": True}, "ETH": {"fee": 5, "out": True, "in": True}}}
+    f.bybit = {"X": {network("ARBI"): {"fee": 0.1, "out": True, "in": True}, "ETH": {"fee": 5, "out": True, "in": True}}}
+    usd, how = f.transfer("X", "binance", "bybit", 1.0)
+    assert "ARBITRUM" in how and usd == 0.1, (usd, how)
+    return f"Bybit 'ARBI' matched to Binance 'ARBITRUM': cheapest route {how} ${usd}"
+
+
 TESTS = [t1_500_inventory_caps_2000_opportunity, t2_2000_inventory_allows_2000, t3_insufficient_usdt,
          t4_no_double_spending, t5_rebalancing_moves_inventory, t6_pnl_from_executed_size,
-         t7_portfolio_identity_with_price_move, t8_wallet_closed_detection, t9_robustness_without_top_trades]
+         t7_portfolio_identity_with_price_move, t8_wallet_closed_detection, t9_robustness_without_top_trades,
+         t10_undo_after_rebalance_never_negative, t11_pending_cost_ignores_paid_transit, t12_network_aliases]
 
 
 def main():

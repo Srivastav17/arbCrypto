@@ -98,14 +98,20 @@ def main():
         print(f"  Still profitable after order-book check + delay: {len(conf)} "
               f"({len(clean)} clean, {len(conf) - len(clean)} suspicious/persistent)")
         if clean:
-            paid, pending, price_pnl = rebalance_summary(c, since)
+            paid, pending, price_pnl = rebalance_summary(c, since)   # pending + price P&L are ALL-TIME
             trade_tot = sum(r["net_profit_usd"] for r in clean)
-            tot = trade_tot - paid - pending
             n_cap, n_rej = cap_counts(c, since)
             print(f"  PAPER (hypothetical) - trades capped by inventory: {n_cap}, rejected: {n_rej}")
-            print(f"  Gross trade profit {inr(trade_tot)} - rebalancing paid {inr(paid)} - pending {inr(pending)}")
-            print(f"  Inventory price P&L (unhedged): {inr(price_pnl)}   "
-                  f"Net portfolio P&L: {inr(trade_tot - paid + price_pnl)}")
+            if since:   # only trades and rebalancing paid can be split by time; never mix them with all-time values
+                tot = trade_tot - paid
+                print(f"  Gross trade profit {inr(trade_tot)} - rebalancing paid {inr(paid)} (this window)")
+                print(f"  All-time, not windowed: rebalancing pending {inr(pending)}, "
+                      f"inventory price P&L {inr(price_pnl)}")
+            else:
+                tot = trade_tot - paid - pending
+                print(f"  Gross trade profit {inr(trade_tot)} - rebalancing paid {inr(paid)} - pending {inr(pending)}")
+                print(f"  Inventory price P&L (unhedged): {inr(price_pnl)}   "
+                      f"Net portfolio P&L: {inr(trade_tot - paid + price_pnl)}")
             per_coin = json.loads(get_state(c, "cross_inventory_summary") or "{}")
             for sym, v in sorted(per_coin.items(), key=lambda kv: -kv[1]["trades"]):
                 print(f"    {sym:<12} {v['trades']:>3} trades  profit ${v['trade_profit']:>7.3f}  "

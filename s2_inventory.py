@@ -122,10 +122,27 @@ class Ledger:
         return delta
 
     def undo(self, sym, delta):
+        """Reverse a booked trade. If a rebalance already moved part of what the trade added, reversing it can
+        leave one exchange short; the shortfall is covered from that asset's funds in transit to the exchange,
+        then from the other exchange - totals are unchanged, only the split is corrected (no fee)."""
         st = self.s[sym]
         for ex, d in delta.items():
             for asset, v in d.items():
                 st["bal"][ex][asset] -= v
+        for ex in EXCH:
+            for asset in ("coin", "usdt"):
+                short = -st["bal"][ex][asset]
+                if short <= 0:
+                    continue
+                for t in st["transit"]:
+                    if short > 0 and t["ex"] == ex and t["asset"] == asset:
+                        take = min(short, t["amount"])
+                        t["amount"] -= take
+                        short -= take
+                st["transit"] = [t for t in st["transit"] if t["amount"] > 0]
+                other = EXCH[1 - EXCH.index(ex)]
+                st["bal"][other][asset] -= short
+                st["bal"][ex][asset] = 0.0
 
     # ---- rebalancing ----
     def needs_rebalance(self, sym, price):
@@ -167,8 +184,17 @@ class Ledger:
         usdt = sum(st["bal"][e]["usdt"] for e in EXCH) + sum(t["amount"] for t in st["transit"] if t["asset"] == "usdt")
         return coin * price + usdt, 4 * CFG["inventory_usd_per_coin"]
 
-    def imbalance_share(self, sym, price):
-        """How far the coin split is from even, 0..1 (1 = one side empty) - used for the pending cost."""
+    def effective(self, sym):
+        """Balances with funds in transit counted at their destination (they are already paid for)."""
         st = self.s[sym]
-        b, y = st["bal"]["binance"]["coin"], st["bal"]["bybit"]["coin"]
+        out = {e: dict(st["bal"][e]) for e in EXCH}
+        for t in st["transit"]:
+            out[t["ex"]][t["asset"]] += t["amount"]
+        return out
+
+    def imbalance_share(self, sym, price):
+        """How far the coin split is from even, 0..1 (1 = one side empty) - used for the pending cost.
+        In-transit funds count at their destination, so a rebalance already paid is not charged again."""
+        eff = self.effective(sym)
+        b, y = eff["binance"]["coin"], eff["bybit"]["coin"]
         return min(1.0, abs(b - y) * price / (2 * CFG["inventory_usd_per_coin"]))

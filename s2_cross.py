@@ -45,6 +45,15 @@ def fetch_book(session, ex, sym):
 
 # Networks both Binance and Bybit support for most tokens (used when Bybit's list cannot be checked)
 COMMON_NETWORKS = {"BSC", "ETH", "ARBITRUM", "OPTIMISM", "MATIC", "SOL", "TRX", "AVAXC", "BASE"}
+# The exchanges name some networks differently; map both to Binance's names so routes can be matched
+NETWORK_ALIASES = {"ARBI": "ARBITRUM", "ARBONE": "ARBITRUM", "OP": "OPTIMISM", "POLYGON": "MATIC",
+                   "BEP20": "BSC", "BNB SMART CHAIN": "BSC", "ERC20": "ETH", "TRC20": "TRX",
+                   "CAVAX": "AVAXC", "AVAX-C": "AVAXC", "AVAXC-CHAIN": "AVAXC"}
+
+
+def network(name):
+    n = str(name).strip().upper()
+    return NETWORK_ALIASES.get(n, n)
 
 
 class WithdrawFees:
@@ -62,7 +71,7 @@ class WithdrawFees:
         try:
             data = get_json(self.s, "https://www.binance.com/bapi/capital/v1/public/capital/getNetworkCoinAll",
                             timeout=20)["data"]
-            self.binance = {c["coin"]: {n["network"]: {"fee": float(n["withdrawFee"]),
+            self.binance = {c["coin"]: {network(n["network"]): {"fee": float(n["withdrawFee"]),
                                                        "out": n.get("withdrawEnable", False),
                                                        "in": n.get("depositEnable", False)}
                                         for n in c.get("networkList", [])} for c in data}
@@ -76,7 +85,7 @@ class WithdrawFees:
                 rows = self.s.get("https://api.bybit.com/v5/asset/coin/query-info", timeout=20, headers={
                     "X-BAPI-API-KEY": key, "X-BAPI-TIMESTAMP": ts, "X-BAPI-RECV-WINDOW": recv,
                     "X-BAPI-SIGN": sign}).json()["result"]["rows"]
-                self.bybit = {r["coin"]: {ch["chain"]: {"fee": float(ch.get("withdrawFee") or 0),
+                self.bybit = {r["coin"]: {network(ch["chain"]): {"fee": float(ch.get("withdrawFee") or 0),
                                                        "out": ch.get("chainWithdraw") == "1",
                                                        "in": ch.get("chainDeposit") == "1"}
                                           for ch in r.get("chains", [])} for r in rows}
@@ -145,11 +154,11 @@ class Inventory:
 
     def pending_cost(self, sym, price):
         """Share of the next rebalance already used up (imbalance x the cost of that rebalance)."""
-        st = self.led.s[sym]
         share = self.led.imbalance_share(sym, price)
         if share <= 0:
             return 0.0, ""
-        b, y = st["bal"]["binance"], st["bal"]["bybit"]
+        eff = self.led.effective(sym)
+        b, y = eff["binance"], eff["bybit"]
         c_src, c_dst = ("binance", "bybit") if b["coin"] > y["coin"] else ("bybit", "binance")
         u_src, u_dst = ("binance", "bybit") if b["usdt"] > y["usdt"] else ("bybit", "binance")
         c_usd, c_how = self.fees.transfer(sym[:-4], c_src, c_dst, price)
@@ -159,6 +168,7 @@ class Inventory:
     def summarize(self, prices):
         """Per coin: trades, gross trade profit, rebalancing paid / pending, inventory price P&L, portfolio P&L."""
         out = {}
+        self.led.settle()
         for sym, st in self.led.s.items():
             price = prices.get(sym) or st["p0"]
             n, profit, capped, rejected = self.conn.execute(
@@ -199,6 +209,8 @@ def robustness(conn, days, since=0, top_n=2, big_gap=0.01):
     profits = sorted((r[0] for r in rows), reverse=True)
     total, top = sum(profits), sum(profits[:top_n])
     paid, pending, _ = rebalance_summary(conn, since)
+    if since:
+        pending = 0.0      # pending is an all-time figure - never mix it into a time window
     net = total - paid - pending
     coins = len(json.loads(get_state(conn, "cross_inventory_summary") or "{}"))
     capital = coins * 4 * CFG["inventory_usd_per_coin"]
@@ -312,9 +324,10 @@ def main():
                 last_check[key] = t0
                 if req is None:
                     continue
-                if ex is None and key in blocked:     # already recorded as rejected in this episode - keep waiting
-                    continue                          # quietly (a rebalance may arrive), do not count it again
-                if ex is None:
+                limited = ex is None or (reason.startswith("capped") and ex["net"] <= 0)
+                if limited and key in blocked:        # already recorded as rejected/capped in this episode - keep
+                    continue                          # waiting quietly (a rebalance may arrive), do not count it again
+                if limited:
                     blocked.add(key)
                 if reason:
                     log.info("TRADE_%s %s buy %s sell %s requested=$%.0f available_buy_usdt=$%.2f "
