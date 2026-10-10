@@ -96,6 +96,9 @@ TRADING = {
     "bsc_wss": os.environ.get("BSC_WSS", "wss://bsc-rpc.publicnode.com"),            # live pool tracking
     "public_mempool": os.environ.get("PUBLIC_MEMPOOL", "true").lower() == "true",     # free pending-trade source
     "mempool_wss": os.environ.get("MEMPOOL_WSS", "wss://bsc-rpc.publicnode.com"),
+    # several FREE feeds at once, de-duplicated by tx hash (live/feeds.py): "name=wss://...,name=wss://..."
+    # (URLs with personal API keys belong in the systemd override, never in code)
+    "mempool_feeds": os.environ.get("MEMPOOL_FEEDS", "publicnode=wss://bsc-rpc.publicnode.com"),
     # one or more regional streams, comma-separated, e.g. https://jp-bscscutum.blockrazor.xyz/stream
     "stream_url": os.environ.get("BLOCKRAZOR_STREAM_URL", ""),
     "stream_state": os.environ.get("BLOCKRAZOR_STATE", "true").lower() == "true",   # ask for storage changes

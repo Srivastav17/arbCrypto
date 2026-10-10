@@ -289,27 +289,33 @@ class PublicMempool:
         tracker.listeners.append(self.on_mined_log)
 
     def on_pending(self, tx):
+        """Process one pending transaction (first sighting). Returns what it was, for the feed coverage records:
+        {"router", "decoded", "touching", "opps"}."""
         self.stats["pending"] += 1
+        flags = {"router": False, "decoded": False, "touching": False, "opps": 0}
         router = ROUTERS.get((tx.get("to") or "").lower())
         if not router:
-            return
+            return flags
         self.stats["router"] += 1
+        flags["router"] = True
         try:
             swaps = decode_swaps(tx["to"], tx["input"], int(tx.get("value") or "0x0", 16), self.wbnb)
         except Exception:
-            return
+            return flags
         if not swaps:
-            return
+            return flags
         self.stats["decoded"] += 1
+        flags["decoded"] = True
         with self.t.lock:
             if self.t.states is None:
-                return
+                return flags
             states = [dict(s, r=dict(s["r"])) if s and s.get("r") else (dict(s) if s else None) for s in self.t.states]
             logs, predicted = self.sim.logs_for(swaps, states)
             head = self.t.head
         if not logs:
-            return
+            return flags
         self.stats["touching"] += 1
+        flags["touching"] = True
         raw = raw_from_fields(tx)
         self.stats["raw_ok"] += raw is not None
         with self.lock:
@@ -320,7 +326,9 @@ class PublicMempool:
         bundle = {"hash": tx["hash"], "source": "public", "nextBlockNumber": head + 1, "maxBlockNumber": head + 2,
                   "txs": [{"hash": tx["hash"], "from": tx.get("from"), "to": tx.get("to"), "value": tx.get("value"),
                            "calldata": tx.get("input"), "raw": raw, "logs": logs}]}
-        self.stats["opps"] += len(self.br.on_bundle(bundle, FREE_BUILDER))
+        flags["opps"] = len(self.br.on_bundle(bundle, FREE_BUILDER))
+        self.stats["opps"] += flags["opps"]
+        return flags
 
     def on_mined_log(self, lg):
         """Real post-swap state of a pool, from the mined transaction's own event: compare with our prediction."""
@@ -349,7 +357,10 @@ class PublicMempool:
         conn = db()
         conn.executescript(ACCURACY)
         self.accuracy_rows = []
-        threading.Thread(target=self.feed, daemon=True, name="public_mempool").start()
+        from live.feeds import MultiFeed, parse_feeds
+        feeds = parse_feeds(CFG["mempool_feeds"]) or [("publicnode", self.url)]
+        self.multi = MultiFeed(feeds, self.on_pending)          # every feed -> de-duplicated -> on_pending once
+        threading.Thread(target=self.multi.run, daemon=True, name="multi_feed").start()
         while True:
             time.sleep(30)
             rows, self.accuracy_rows = self.accuracy_rows, []
@@ -358,8 +369,9 @@ class PublicMempool:
                                  "mined_block) VALUES (?,?,?,?,?,?,?,?)", rows)
                 conn.commit()
             s = self.stats
-            heartbeat(conn, "live_mempool", f"public mempool: {s['pending']} pending, {s['router']} router swaps, "
-                                            f"{s['touching']} touch our pools, {s['opps']} opportunities")
+            feeds_txt = ", ".join(f"{n} {'up' if h['connected'] else 'DOWN'}" for n, h in self.multi.health().items())
+            heartbeat(conn, "live_mempool", f"{feeds_txt} | {s['pending']} unique pending, {s['router']} router "
+                                            f"swaps, {s['touching']} touch our pools, {s['opps']} opportunities")
 
     def feed(self):
         while True:
