@@ -50,7 +50,8 @@ PAPER = {
     "live_execution": os.environ.get("LIVE_EXECUTION", "false").lower() == "true",   # must stay false
     "anvil": os.path.expanduser(os.environ.get("ANVIL_BIN", "~/.foundry/bin/anvil")),
     # READ-only sources of fork state - deliberately NOT the nodes the live engine uses (rate limits are per node)
-    "fork_rpcs": ["https://bsc-dataseed2.bnbchain.org", "https://bsc-dataseed3.bnbchain.org",
+    # FORK_RPC (comma-separated) overrides the free list: a reliable/paid node makes fork replays dependable
+    "fork_rpcs": [u for u in os.environ.get("FORK_RPC", "").split(",") if u] or ["https://bsc-dataseed2.bnbchain.org", "https://bsc-dataseed3.bnbchain.org",
                   "https://bsc-dataseed4.bnbchain.org", "https://bsc-dataseed2.binance.org",
                   "https://bsc-dataseed3.binance.org", "https://bsc-dataseed1.defibit.io",
                   "https://bsc-dataseed3.defibit.io", "https://bsc-dataseed2.ninicoin.io",
@@ -92,9 +93,14 @@ TRADING = {
     "chain_id": 56,
     # real-time detection (live/stream.py)
     "bsc_wss": os.environ.get("BSC_WSS", ""),                        # paid WebSocket RPC for pool logs
-    "stream_url": os.environ.get("BLOCKRAZOR_STREAM_URL", ""),       # e.g. https://jp-bscscutum.blockrazor.xyz/stream
+    # one or more regional streams, comma-separated, e.g. https://jp-bscscutum.blockrazor.xyz/stream
+    "stream_url": os.environ.get("BLOCKRAZOR_STREAM_URL", ""),
+    "stream_state": os.environ.get("BLOCKRAZOR_STATE", "true").lower() == "true",   # ask for storage changes
     "stream_token": os.environ.get("BLOCKRAZOR_TOKEN", ""),
     "gas_price_gwei": float(os.environ.get("GAS_PRICE_GWEI", 0.1)),   # BlockRazor: bundle avg must be >= 0.1 gwei
+    # gas LIMIT of our transaction (only gas USED is paid). Large trades cross many v3 price levels: a PAPER rehearsal
+    # of a $107k trade ran out of gas at 600k; fork tests of very large trades used up to 3.2M.
+    "gas_limit": int(os.environ.get("GAS_LIMIT", 4_000_000)),
     "max_bid_bnb": float(os.environ.get("MAX_BID_BNB", 0.01)),       # per-trade bid cap (the contract has its own)
 }
 
@@ -107,6 +113,9 @@ INTRA = {
 
 # ---------- 5. Cross-exchange funding: Delta India / Binance / Bybit perps ----------
 XFUND = {
+    # PAPER only: S5 has no exchange order-execution path (not built while S5 is unprofitable in paper);
+    # S5_MODE=LIVE is refused at start-up and the strategy keeps paper trading.
+    "mode": os.environ.get("S5_MODE", "PAPER").upper(),
     "poll_seconds": 60,
     "capital_usd": 1500,               # paper capital (covers margin on both exchanges at ~2x)
     "max_positions": 6,                # notional per position = capital / max_positions ($250)

@@ -111,7 +111,7 @@ class Backrunner:
         self.t, self.submit, self.endpoint = tracker, submit, endpoint
         self.stats = {"bundles": 0, "touching": 0, "opps": 0, "skipped_liquidity": 0}
 
-    def on_bundle(self, b):
+    def on_bundle(self, b, endpoint=None):
         self.stats["bundles"] += 1
         t = self.t
         logs = [lg for tx in b.get("txs", []) for lg in (tx.get("logs") or [])
@@ -143,7 +143,8 @@ class Backrunner:
             nxt = int(b.get("nextBlockNumber") or t.head + 1)
             opp = {"block": nxt - 1, "tx_index": None, "tx_hash": b.get("hash"), "gap": best, "detected_at": now,
                    "target_block": nxt, "max_block": int(b.get("maxBlockNumber") or nxt),
-                   "trigger": {"hash": b.get("hash"), "endpoint": self.endpoint,
+                   "trigger": {"hash": b.get("hash"), "endpoint": endpoint or self.endpoint,
+                               "state": b.get("state"),          # storage changes (stream URL with ?state=true)
                                "proxy_bid": b.get("proxyBidContract"), "refund_address": b.get("refundAddress"),
                                "refund_cfg": int(b.get("refundCfg") or 0),
                                "txs": [{k: tx.get(k) for k in ("hash", "from", "to", "value", "calldata")}
@@ -154,18 +155,59 @@ class Backrunner:
         return out
 
 
+def stream_urls():
+    """Every configured regional stream (BlockRazor: different regions carry different flow), with ?state=true so
+    each pending bundle carries its storage changes - the execution check needs them to rebuild the post-trade state."""
+    out = []
+    for u in CFG["stream_url"].split(","):
+        u = u.strip()
+        if u and CFG["stream_state"] and "state=" not in u:
+            u += ("&" if "?" in u else "?") + "state=true"
+        if u:
+            out.append(u)
+    return out
+
+
+def endpoint_of(url):
+    """Bundles must be sent to the same domain the stream came from."""
+    return url.split("/stream", 1)[0]
+
+
 def run(submit):
-    """Start tracker + stream (configured by BSC_WSS, BLOCKRAZOR_STREAM_URL, BLOCKRAZOR_TOKEN)."""
+    """Start tracker + every regional stream (configured by BSC_WSS, BLOCKRAZOR_STREAM_URL, BLOCKRAZOR_TOKEN)."""
     if not (CFG["bsc_wss"] and CFG["stream_url"] and CFG["stream_token"]):
         log.info("real-time stream off (needs BSC_WSS, BLOCKRAZOR_STREAM_URL, BLOCKRAZOR_TOKEN)")
         return
+    from common import db, heartbeat
     tracker = PoolTracker(CFG["bsc_wss"])
     threading.Thread(target=tracker.run, daemon=True, name="pool_tracker").start()
     while tracker.states is None:
         time.sleep(0.5)
-    br = Backrunner(tracker, submit, CFG["stream_url"].rsplit("/stream", 1)[0])
-    for bundle in stream_bundles(CFG["stream_url"], CFG["stream_token"]):
-        try:
-            br.on_bundle(bundle)
-        except Exception as e:
-            log.warning("bundle %s: %s", bundle.get("hash"), e)
+    urls = stream_urls()
+    br = Backrunner(tracker, submit, endpoint_of(urls[0]))
+    seen, order, lock = set(), [], threading.Lock()
+
+    def consume(url):
+        for bundle in stream_bundles(url, CFG["stream_token"]):
+            h = bundle.get("hash")
+            with lock:                               # the same bundle can arrive from several regions
+                if h in seen:
+                    continue
+                seen.add(h)
+                order.append(h)
+                if len(order) > 20000:
+                    seen.discard(order.pop(0))
+            try:
+                br.on_bundle(bundle, endpoint_of(url))
+            except Exception as e:
+                log.warning("bundle %s: %s", h, e)
+
+    for u in urls:
+        threading.Thread(target=consume, args=(u,), daemon=True, name=f"stream:{endpoint_of(u)}").start()
+    conn = db()
+    while True:
+        time.sleep(30)
+        st = br.stats
+        heartbeat(conn, "live_stream", f"{len(urls)} stream(s), head {tracker.head}, {tracker.events} pool events, "
+                                       f"{st['bundles']} bundles, {st['touching']} touch our pools, "
+                                       f"{st['opps']} opportunities")

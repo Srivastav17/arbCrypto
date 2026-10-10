@@ -4,8 +4,9 @@ For every plan with a signed transaction, the same raw bytes are executed on a f
 them - directly behind the transaction that opened the gap (a backrun):
   post-block opportunity: fork at block B-1, replay block B's transactions up to the trigger with their original
                           signed bytes, add OUR raw transaction, mine them as one block.
-  pending opportunity:    fork at the head, replay the pending trigger transaction (only possible when the stream
-                          disclosed its from/to/calldata), add OUR raw transaction, mine them as one block.
+  pending opportunity:    fork at the head, apply the pending trade's storage changes (BlockRazor stream with
+                          ?state=true) - or replay it when the stream disclosed its from/to/calldata - then add OUR
+                          raw transaction and mine.
 The receipt shows whether LIVE's transaction would succeed or revert, its gas, and its real profit (Executed event).
 
 Contract on the fork:
@@ -27,7 +28,7 @@ from eth_utils import keccak, to_checksum_address
 from common import Rpc, db, get_logger
 from config import PAPER, TRADING as CFG
 from live import deploy
-from live.executor import GAS_LIMIT, parse_executed_v2
+from live.executor import parse_executed_v2
 from paper import arb
 from paper.fork import Fork, RpcFailed
 
@@ -98,13 +99,18 @@ class Simulator:
                 return {"status": "NOT REPRODUCIBLE", "reason": "raw transaction unavailable"}
             trigger, ts, coinbase = ("raw", raws), int(block["timestamp"], 16), block["miner"]
         else:
-            txs = (opp.get("trigger") or {}).get("txs") or []
-            if not txs or any(not (t.get("from") and t.get("calldata") is not None and t.get("to")) for t in txs):
+            trig = opp.get("trigger") or {}
+            txs = trig.get("txs") or []
+            if trig.get("state"):                       # storage changes from the stream (?state=true)
+                trigger = ("state", trig["state"])
+            elif txs and all(t.get("from") and t.get("calldata") is not None and t.get("to") for t in txs):
+                trigger = ("impersonate", txs)
+            else:
                 return {"status": "NOT REPRODUCIBLE",
-                        "reason": "stream did not disclose the trigger's from/to/calldata (cannot replay it)"}
-            fork_block, trigger, ts, coinbase = head, ("impersonate", txs), None, None
+                        "reason": "stream gave neither state changes nor the trigger's from/to/calldata"}
+            fork_block, ts, coinbase = head, None, None
         notes = []
-        with Fork(block=fork_block, port=PORT) as fork:
+        with self.open_fork(fork_block) as fork:
             fork.rpc("evm_setAutomine", [False])       # everything below lands in ONE block, like the real one
             setup = self.prepare_contract(fork, p, notes)
             self.prepare_balances(fork, p, notes)
@@ -116,6 +122,10 @@ class Simulator:
                 if trigger[0] == "raw":
                     for raw in trigger[1]:
                         fork.send_raw(raw)
+                elif trigger[0] == "state":                     # the pending trade's effect, slot by slot
+                    for addr, slots in trigger[1].items():
+                        for slot, val in slots.items():
+                            fork.rpc("anvil_setStorageAt", [addr, slot, "0x" + val[2:].rjust(64, "0")])
                 else:
                     for t in trigger[1]:
                         fork.rpc("anvil_impersonateAccount", [t["from"]])
@@ -145,10 +155,24 @@ class Simulator:
                 bid_usd = p["bid"][3] / 1e18 * p["bnb_usd"]
                 return {"status": "SUCCEEDED", "reason": "; ".join(notes), "gas_used": gas_used,
                         "profit_tokens": profit, "net_usd": profit * p["x_usd"] - gas_usd - bid_usd}
-            why = arb.revert_reason(fork, p["executor"], p["contract"], p["calldata"]) \
-                if gas_used < GAS_LIMIT else "out of gas"
+            if gas_used >= p["gas_limit"] * 0.95:      # nested calls only get 63/64 of what is left
+                why = f"out of gas: used {gas_used:,} of the {p['gas_limit']:,} limit"
+            else:
+                why = arb.revert_reason(fork, p["executor"], p["contract"], p["calldata"])
             return {"status": "REVERTED", "reason": "; ".join([why] + notes), "gas_used": gas_used,
                     "net_usd": -gas_usd}
+
+    @staticmethod
+    def open_fork(block, attempts=3):
+        """A fork at `block`; a slow or refusing source node is retried with the next source (Fork rotates)."""
+        err = None
+        for _ in range(attempts):
+            try:
+                return Fork(block=block, port=PORT)
+            except RuntimeError as e:
+                err = e
+                time.sleep(1)
+        raise RuntimeError(f"fork could not start after {attempts} attempts ({err})")
 
     def prepare_contract(self, fork, p, notes):
         """Real deployed contract: nothing to do. Not deployed: install the contract at ARB_CONTRACT WITHOUT a
@@ -184,7 +208,7 @@ class Simulator:
         return setup
 
     def prepare_balances(self, fork, p, notes):
-        executor, need = p["executor"], GAS_LIMIT * p["gas_price_wei"]
+        executor, need = p["executor"], p["gas_limit"] * p["gas_price_wei"]
         fork.rpc("anvil_setNonce", [executor, hex(p["nonce"])])       # the nonce LIVE used (mainnet value)
         real = int(self.rpc.call("eth_getBalance", [executor, "latest"]), 16)
         if real < need:

@@ -38,14 +38,14 @@ CREATE INDEX IF NOT EXISTS ix_live_ts ON live_trades (ts);
 """
 NEW_COLUMNS = (("opp_id", "TEXT"), ("source", "TEXT"), ("dispatch", "TEXT"), ("plan_json", "TEXT"),
                ("sim_status", "TEXT"), ("sim_reason", "TEXT"), ("sim_gas_used", "INTEGER"),
-               ("sim_profit_tokens", "REAL"), ("sim_net_usd", "REAL"), ("sim_latency_s", "REAL"))
+               ("sim_profit_tokens", "REAL"), ("sim_net_usd", "REAL"), ("sim_latency_s", "REAL"),
+               ("outcome", "TEXT"), ("outcome_detail", "TEXT"))
 
 BID = "(address,address,uint256,uint256)"     # target (proxyBid contract), refundAddress, refundCfg, value (wei)
 NO_BID = ("0x" + "0" * 40, "0x" + "0" * 40, 0, 0)
 EXECUTE_V2 = selector(f"execute(address,uint256,{arb.LEG},{arb.LEG},uint256,uint256,{BID})")
 EXECUTED_V2 = topic("Executed(address,uint256,address,uint256,uint256)")
 FLASH_V2_DEXES = {"pancake_v2"}   # v2 pairs whose flash callback (pancakeCall) the contract implements
-GAS_LIMIT = DEX["gas_units"] * 2
 
 
 def execute_v2_data(token_in, amount_in, leg_a, leg_b, min_profit, max_block, bid=NO_BID):
@@ -82,7 +82,7 @@ class LiveExecutor:
         self.pools = None
         self.wallet = None
         self.rpc = None
-        self.builders = builders.configured(CFG["builders"], CFG["builder_token"])
+        self.builders = builders.configured(self.builder_urls(), CFG["builder_token"])
         self.nonce, self.nonce_block = None, -1
         self.sim = None                    # live.simulate.Simulator, set in main() when anvil is available
         self.stats = {"seen": 0, "would_trade": 0, "sent": 0}
@@ -92,6 +92,14 @@ class LiveExecutor:
             self.q.put_nowait(opp)
         except queue.Full:
             log.warning("live queue full - opportunity at block %s dropped", opp.get("block"))
+
+    @staticmethod
+    def builder_urls():
+        """BUILDER_URLS if set; otherwise BlockRazor at each stream's own domain (bundles must go to the domain the
+        pending trade was read from)."""
+        if CFG["builders"]:
+            return CFG["builders"]
+        return [f"blockrazor={u.strip().split('/stream', 1)[0]}" for u in CFG["stream_url"].split(",") if u.strip()]
 
     def setup_missing(self):
         miss = []
@@ -142,6 +150,7 @@ class LiveExecutor:
                 if opp is not None:
                     self.handle(conn, opp)
                 self.reconcile(conn)
+                self.observe(conn)
             except Exception as e:
                 log.warning("live executor error: %s", e)
             heartbeat(conn, "live_exec", f"{CFG['mode']}: {self.stats['seen']} seen, "
@@ -171,6 +180,7 @@ class LiveExecutor:
              "detected_at": opp["detected_at"], "planned_at": now, "block": opp["block"],
              "tx_index": opp["tx_index"], "trigger_hash": opp["tx_hash"], "target_block": target,
              "max_block": max_block, "route": g["route"], "pair": f"{y}/{x}", "token_in": x, "token_mid": y,
+             "trigger_txs": [t.get("hash") for t in (trig.get("txs") or []) if t.get("hash")],
              "direction": f"buy {y} with {x} on {pa['dex']}, sell {y} for {x} on {pb['dex']}",
              "buy_dex": pa["dex"], "buy_pool": pa["pair"], "sell_dex": pb["dex"], "sell_pool": pb["pair"],
              "amount_in": e["amount_in"], "amount_in_raw": int(e["amount_in"] * 10 ** dec[x]),
@@ -182,14 +192,14 @@ class LiveExecutor:
                                                                              "b": e.get("state_b")},
              "would_trade": d.would_trade, "trade_reasons": d.trade_reasons, "setup_missing": setup,
              "contract": CFG["contract"] or None, "executor": self.wallet.address if self.wallet else None,
-             "nonce": None, "gas_price_wei": int(CFG["gas_price_gwei"] * 1e9), "gas_limit": GAS_LIMIT,
+             "nonce": None, "gas_price_wei": int(CFG["gas_price_gwei"] * 1e9), "gas_limit": CFG["gas_limit"],
              "calldata": None, "raw_tx": None, "tx_hash": None, "builder": None, "request": None}
         if self.wallet is not None and CFG["contract"]:
             p["calldata"] = execute_v2_data(DEX["tokens"][x], p["amount_in_raw"], arb.leg(pa), arb.leg(pb),
                                             min_profit, max_block, bid)
             p["nonce"] = self.current_nonce(target)
             signed = self.wallet.sign_transaction({
-                "nonce": p["nonce"], "gasPrice": p["gas_price_wei"], "gas": GAS_LIMIT,
+                "nonce": p["nonce"], "gasPrice": p["gas_price_wei"], "gas": p["gas_limit"],
                 "to": to_checksum_address(CFG["contract"]), "value": 0, "data": p["calldata"],
                 "chainId": CFG["chain_id"]})
             p["raw_tx"] = "0x" + signed.raw_transaction.hex().removeprefix("0x")
@@ -241,7 +251,8 @@ class LiveExecutor:
     def record(self, conn, p, how, status, bundle_id):
         stored = {k: v for k, v in p.items() if not k.startswith("_")}
         reasons = "; ".join(p["trade_reasons"] + [f"missing {m}" for m in p["setup_missing"]] + [how])
-        cols = dict(ts=time.time(), mode=CFG["mode"], block=p["block"], tx_index=p["tx_index"],
+        outcome = None if p["source"] == "pending" else "post-block: gap already mined - cannot be backrun live"
+        cols = dict(ts=time.time(), mode=CFG["mode"], block=p["block"], tx_index=p["tx_index"], outcome=outcome,
                     trigger_hash=p["trigger_hash"], route=p["route"], token_in=p["token_in"], amount_in=p["amount_in"],
                     trade_usd=p["trade_usd"], gross_usd=p["gross_usd"], gas_usd=p["gas_usd"], bid_usd=p["bid_usd"],
                     net_after_bid_usd=p["net_after_bid_usd"], bnb_usd=p["bnb_usd"],
@@ -288,6 +299,40 @@ class LiveExecutor:
             conn.execute("UPDATE live_trades SET status=?, actual_net_usd=? WHERE id=?", (status, net, r["id"]))
             conn.commit()
             log.info("RECONCILE trade %d: %s%s", r["id"], status, f" net ${net:.4f}" if net is not None else "")
+
+    def observe(self, conn, limit=20):
+        """What happened in the real market to each pending opportunity, once its deadline has passed:
+        trigger not included / included and the gap taken by someone else (who, how many transactions later) /
+        included and nobody took it / our own transaction won (LIVE). PAPER and LIVE alike."""
+        rows = conn.execute("SELECT id, plan_json, max_block, signed_tx_hash FROM live_trades WHERE source='pending' "
+                            "AND outcome IS NULL ORDER BY id LIMIT ?", (limit,)).fetchall()
+        if not rows:
+            return
+        head = int(self.rpc.call("eth_blockNumber", []), 16)
+        for r in rows:
+            if head <= r["max_block"] + 2:
+                continue
+            p = json.loads(r["plan_json"])
+            pools = {p["buy_pool"].lower(), p["sell_pool"].lower()}
+            trig = (p.get("trigger_txs") or [p["trigger_hash"]])[-1]
+            rc = self.rpc.call("eth_getTransactionReceipt", [trig]) if trig else None
+            if not rc:
+                outcome, detail = "trigger not included", f"by block {r['max_block']}"
+            else:
+                blk, idx = int(rc["blockNumber"], 16), int(rc["transactionIndex"], 16)
+                txs = self.rpc.call("eth_getBlockByNumber", [hex(blk), False])["transactions"]
+                outcome, detail = "trigger included, gap not taken in the next 3 transactions", f"block {blk} tx {idx}"
+                for k, h in enumerate(txs[idx + 1:idx + 4], 1):
+                    if r["signed_tx_hash"] and h.lower() == r["signed_tx_hash"].lower():
+                        outcome, detail = "WON (our transaction)", f"block {blk} tx {idx + k}"
+                        break
+                    rk = self.rpc.call("eth_getTransactionReceipt", [h])
+                    if rk and pools & {lg["address"].lower() for lg in rk.get("logs", [])}:
+                        outcome = "taken by another bot"
+                        detail = f"block {blk}: trigger tx {idx}, taken {k} tx later by {rk['from']} via {rk['to']}"
+                        break
+            conn.execute("UPDATE live_trades SET outcome=?, outcome_detail=? WHERE id=?", (outcome, detail, r["id"]))
+            conn.commit()
 
     # ---- limits read from what actually happened ----
     @staticmethod

@@ -326,12 +326,16 @@ def main():
     first = conn.execute("SELECT MIN(opened_at) FROM xfund_positions").fetchone()[0]
     mark_started(conn, "s5_delta_funding", first)
     log.info("Delta cross-exchange funding paper bot started")
+    if CFG["mode"] != "PAPER":   # S5 has NO order-execution path: LIVE is refused, the strategy keeps paper trading
+        log.error("S5_MODE=%s refused: S5 exchange order execution is not built - running PAPER", CFG["mode"])
     while True:
         try:
             n, best = run_cycle(conn, others)
             note = f"{n} open"
             if best:
                 note += f", best gap {best['coin']} {best['base_ex']} vs {best['other_ex']} {best['apr']:.0%} APR"
+            if CFG["mode"] != "PAPER":
+                note += f" (S5_MODE={CFG['mode']} refused: PAPER only)"
             heartbeat(conn, "s5_delta_funding", note)
         except Exception as e:
             log.warning("cycle error: %s", e)

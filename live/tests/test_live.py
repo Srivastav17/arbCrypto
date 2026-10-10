@@ -368,11 +368,56 @@ def t15_only_approved_files_can_send():
     return f"send methods appear only in {sorted(found)}"
 
 
+def t16_streams_and_builder_from_config():
+    from live import stream
+    saved = dict(TRADING)
+    try:
+        TRADING.update(stream_url="https://jp-bscscutum.blockrazor.xyz/stream, https://us-bscscutum.blockrazor.xyz/stream",
+                       stream_state=True, builders=[])
+        urls = stream.stream_urls()
+        assert urls == ["https://jp-bscscutum.blockrazor.xyz/stream?state=true",
+                        "https://us-bscscutum.blockrazor.xyz/stream?state=true"], urls
+        assert [stream.endpoint_of(u) for u in urls] == ["https://jp-bscscutum.blockrazor.xyz",
+                                                         "https://us-bscscutum.blockrazor.xyz"]
+        assert lx.LiveExecutor.builder_urls() == ["blockrazor=https://jp-bscscutum.blockrazor.xyz",
+                                                   "blockrazor=https://us-bscscutum.blockrazor.xyz"]
+        ex = lx.LiveExecutor()
+        assert ex.pick_builder({"endpoint": "https://us-bscscutum.blockrazor.xyz"}).url == \
+            "https://us-bscscutum.blockrazor.xyz", "bundle must go to the domain the pending trade came from"
+    finally:
+        restore(saved)
+    return "2 regional streams with ?state=true; builders derived per region; bundle routed to the source region"
+
+
+def t17_outcome_of_pending_opportunity():
+    ex, conn, saved = executor("PAPER", True)
+    try:
+        buy, other = StubPools.pools[0]["pair"], "0x" + "99" * 20
+        chain = {"eth_blockNumber": "0x200", "eth_getTransactionCount": "0x7",
+                 ("eth_getTransactionReceipt", "0xtrig"): {"blockNumber": "0x64", "transactionIndex": "0x3"},
+                 ("eth_getBlockByNumber", "0x64"): {"transactions": ["0xa", "0xb", "0xc", "0xtrig", "0xother",
+                                                                     "0xbot"]},
+                 ("eth_getTransactionReceipt", "0xother"): {"from": "0x1", "to": "0x2", "logs": [{"address": other}]},
+                 ("eth_getTransactionReceipt", "0xbot"): {"from": "0xb0", "to": "0xc0", "logs": [{"address": buy}]}}
+        ex.rpc = type("R", (), {"call": staticmethod(
+            lambda m, p, **k: chain[m] if m in chain else chain.get((m, p[0])))})()
+        o = opp()
+        o["trigger"]["txs"] = [{"hash": "0xtrig"}]
+        ex.handle(conn, o)
+        ex.observe(conn)
+        r = conn.execute("SELECT outcome, outcome_detail FROM live_trades").fetchone()
+        assert r["outcome"] == "taken by another bot" and "taken 2 tx later by 0xb0" in r["outcome_detail"], dict(r)
+        return f"pending opportunity after its deadline -> '{r['outcome']}' ({r['outcome_detail']})"
+    finally:
+        restore(saved)
+
+
 TESTS = [t01_defaults_never_send, t02_everything_allowed_sends, t03_each_limit_blocks,
          t04_switches_block_but_trade_is_judged, t05_kill_switch, t06_bid_is_counted,
          t07_paper_builds_everything_never_sends, t08_live_without_builder_never_sends, t09_non_flash_leg_a_blocked,
          t10_min_profit_covers_gas_and_bid, t11_blockrazor_request_format, t12_live_end_to_end_with_fake_builder,
-         t13_paper_vs_live_equivalence, t14_broadcast_guard, t15_only_approved_files_can_send]
+         t13_paper_vs_live_equivalence, t14_broadcast_guard, t15_only_approved_files_can_send,
+         t16_streams_and_builder_from_config, t17_outcome_of_pending_opportunity]
 
 
 def main():

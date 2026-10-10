@@ -14,6 +14,7 @@ import time
 from common import Rpc, db
 from config import BSC_RPC_CALLS, TRADING as CFG
 from live import broadcast
+from live.executor import LiveExecutor
 
 PATH = [
     ("market data", "s4_dex.main(): eth_getLogs replay of every block | live/stream.py: WebSocket logs + BlockRazor "
@@ -37,11 +38,13 @@ UNTESTED = [
     "BlockRazor bundle submission against the real endpoint (format from docs; tested only against a local fake "
     "server) - needs a subscription; first LIVE bundles must be checked by hand",
     "BlockRazor private stream data (format from docs; tested with synthetic bundles) - needs a subscription",
-    "pending-trigger replay on the fork: only possible if the stream discloses from/to/calldata",
+    "real pending trades on the fork: the state-change path is tested with a locally generated swap "
+    "(live/tests/test_pending_e2e.py); real stream state changes need a subscription",
     "bid payment to the REAL BlockRazor proxyBid contract (tested only with a mock auction contract)",
     "ArbExecutorV2 on mainnet: not deployed; no external security review",
-    "fork replay: Anvil sometimes leaves replayed transactions unmined; EIP-7702 transactions are rejected "
-    "(--hardfork cancun) -> those executions are recorded as NOT REPRODUCIBLE",
+    "fork execution checks depend on the fork source: free public nodes refuse or drop older state (seen as "
+    "'no receipt' / 'anvil did not start') -> set FORK_RPC to a reliable paid node; EIP-7702 transactions are "
+    "rejected (--hardfork cancun); such checks are recorded as NOT REPRODUCIBLE",
     "S5: no LIVE order path exists (paper only by decision); S5 PAPER cannot rehearse LIVE order submission",
 ]
 
@@ -84,8 +87,12 @@ def setup_status():
     s = {"TRADING_MODE": CFG["mode"], "TRADING_ENABLED": CFG["enabled"],
          "kill file": os.path.exists(CFG["kill_file"]), "contract (ARB_CONTRACT)": CFG["contract"] or "not set",
          "owner (ARB_OWNER)": CFG["owner"] or "not set", "executor keystore": bool(CFG["keystore"]),
-         "builder": ", ".join(CFG["builders"]) or "not set", "pending stream": bool(CFG["stream_url"]),
-         "WebSocket RPC": bool(CFG["bsc_wss"])}
+         "builder": ", ".join(LiveExecutor.builder_urls()) or "not set",
+         "pending stream (BLOCKRAZOR_STREAM_URL)": CFG["stream_url"] or "not set",
+         "stream token (BLOCKRAZOR_TOKEN)": bool(CFG["stream_token"]),
+         "WebSocket RPC (BSC_WSS)": bool(CFG["bsc_wss"]),
+         "fork source (FORK_RPC)": os.environ.get("FORK_RPC") or "free public nodes (unreliable)",
+         "real-time pending path active": bool(CFG["bsc_wss"] and CFG["stream_url"] and CFG["stream_token"])}
     try:
         r = Rpc(BSC_RPC_CALLS)
         if CFG["contract"]:
@@ -99,6 +106,17 @@ def setup_status():
     except Exception as e:
         s["chain check"] = f"failed: {e}"
     return s
+
+
+def s5_status(conn):
+    from config import XFUND
+    out = {"S5_MODE": XFUND["mode"] + ("" if XFUND["mode"] == "PAPER" else " (refused - PAPER only)")}
+    if conn.execute("SELECT name FROM sqlite_master WHERE name='s5_paper_log'").fetchone():
+        out["paper log events"] = dict(conn.execute("SELECT event, COUNT(*) FROM s5_paper_log GROUP BY 1").fetchall())
+    r = conn.execute("SELECT status, COUNT(*), ROUND(SUM(funding_usd), 2), ROUND(SUM(fees_usd), 2), "
+                     "ROUND(SUM(COALESCE(pnl_usd, mtm_pnl_usd)), 2) FROM xfund_positions GROUP BY 1").fetchall()
+    out["positions (status, n, funding, fees, P&L)"] = [tuple(x) for x in r]
+    return out
 
 
 def main():
@@ -128,6 +146,9 @@ def main():
         print(f"   BUG? {b}")
     print("\n6. Setup:")
     for k, v in setup_status().items():
+        print(f"   {k:<30} {v}")
+    print("\n   S5 (paper only - no order path by decision):")
+    for k, v in s5_status(db()).items():
         print(f"   {k:<30} {v}")
     print("\n7. Components NOT yet exercised end to end (each needs its own validation before LIVE):")
     for u in UNTESTED:
