@@ -69,6 +69,22 @@ tr:last-child td { border-bottom: none; }
   </header>
   <div class="pills" id="bots"></div>
 
+  <section>
+    <h3>NOW · S6 on FREE pending trades — production PAPER path <span class="sub" id="freeSince"></span></h3>
+    <p>Only data since this pipeline started (10 Oct). Free public-mempool feeds → de-duplicated → the same S6 maths →
+      signed paper transaction (never sent). "Still open at ready" = the same S6 calculation repeated on the latest pool
+      state when the transaction was ready, and the trigger not yet mined. Paper profit counts only trades whose exact
+      transaction succeeded on a local fork AND were still open at ready.</p>
+    <div class="grid">
+      <div class="card"><h2>Verdict</h2><div class="big" id="kf0"></div><div class="kv" id="kvf0"></div></div>
+      <div class="card"><h2>Free feeds</h2><div class="big" id="kf1"></div><div class="kv" id="kvf1"></div></div>
+      <div class="card"><h2>S6 on pending trades</h2><div class="big" id="kf2"></div><div class="kv" id="kvf2"></div></div>
+    </div>
+    <div class="tablebox" id="tf1"></div>
+    <div class="tablebox" id="tf2"></div>
+  </section>
+
+  <h3 style="margin-top:28px">Strategies since 4 Oct (cumulative; card 7 = old post-block method, no competitor)</h3>
   <div class="grid">
     <div class="card"><h2>1 · Funding arbitrage</h2><div class="big" id="k1"></div><div class="kv" id="kv1"></div></div>
     <div class="card"><h2>2 · Cross-exchange</h2><div class="big" id="k2"></div><div class="kv" id="kv2"></div></div>
@@ -76,7 +92,7 @@ tr:last-child td { border-bottom: none; }
     <div class="card"><h2>4 · DEX-to-DEX</h2><div class="big" id="k4"></div><div class="kv" id="kv4"></div></div>
     <div class="card"><h2>5 · Cross-exchange funding</h2><div class="big" id="k5"></div><div class="kv" id="kv5"></div></div>
     <div class="card"><h2>6 · Intra-block replay</h2><div class="big" id="k6"></div><div class="kv" id="kv6"></div></div>
-    <div class="card"><h2>7 · Paper execution (local fork)</h2><div class="big" id="k7"></div><div class="kv" id="kv7"></div></div>
+    <div class="card"><h2>7 · Paper execution (local fork, OLD method)</h2><div class="big" id="k7"></div><div class="kv" id="kv7"></div></div>
   </div>
 
   <section>
@@ -354,6 +370,38 @@ async function load() {
     ["Flash loans", "NOT BUILT - future option. No flash-loan economics are included in any number on this page."],
     ["Looping", "Verified on a fork (25 small round trips kept 99.90-100% of one large trade's profit, at 13-23x the gas). NOT BUILT in the contract."],
     ["Optimal trade size percentiles", `50%: ${usd(A.size_p50 || 0, 0)}  ·  90%: ${usd(A.size_p90 || 0, 0)}  ·  99%: ${usd(A.size_p99 || 0, 0)}`]], "–");
+
+  // ---- NOW: S6 on free pending trades (only data since the pipeline started) ----
+  const f = d.free || {};
+  const s6 = f.s6 || {};
+  const nz = (v, fmt) => v === null || v === undefined ? "–" : fmt(v);
+  document.getElementById("freeSince").textContent = f.since ? `· since ${when(f.since)} (${dur(f.hours / 24)})` : "· starting…";
+  document.getElementById("kf0").innerHTML = `<span class="${(f.verdict || "").startsWith("PROVEN") ? "pos" : "neg"}">${esc(f.verdict || "measuring")}</span>`;
+  kv("kvf0", [["Measured", dur((f.hours || 0) / 24)], ["Mode", "PAPER (nothing sent)"],
+    ["Prediction accuracy", f.acc_n ? `${f.acc_ok}/${f.acc_n} within 0.01%` : "–"],
+    ["Theoretical profit", money(s6.theoretical || 0)], ["Paper profit (open at ready)", money(s6.paper || 0)]]);
+  document.getElementById("kf1").innerHTML = `${(f.unique || 0).toLocaleString()} <small>unique pending txs</small>`;
+  kv("kvf1", [["Feeds", (f.feeds || []).map(x => esc(x.name)).join(", ") || "–"],
+    ["Seen by 2+ feeds", pct(f.multi_share || 0, 1)], ["DEX router swaps", (f.router || 0).toLocaleString()],
+    ["Decoded", (f.decoded || 0).toLocaleString()], ["Touch S6 pools", (f.touching || 0).toLocaleString()]]);
+  document.getElementById("kf2").innerHTML = `${s6.opps || 0} <small>S6 opportunities</small>`;
+  kv("kvf2", [["Pass risk checks (would trade)", s6.would_trade || 0],
+    ["Arrival → paper-ready (p50 / p90)", s6.lat_p50 == null ? "–" : `${Math.round(s6.lat_p50)} / ${Math.round(s6.lat_p90)} ms`],
+    ["Still open at ready", s6.checked ? `${s6.still_open}/${s6.checked}` : "–"],
+    ["Open at ready & nobody took it", s6.untaken || 0],
+    ["Paper trades counted", s6.paper_n || 0],
+    ["On-chain outcomes", (s6.outcomes || []).map(([k, n]) => `${n}× ${esc(k)}`).join("<br>") || "–"]]);
+  table("tf1", [["Feed", r => esc(r.name)], ["Pending msgs", r => (r.msgs || 0).toLocaleString(), "num"],
+    ["First seen", r => (r.firsts || 0).toLocaleString(), "num"], ["Only this feed", r => (r.only || 0).toLocaleString(), "num"],
+    ["Later than fastest p50 / p90", r => r.p50 == null ? "–" : `${Math.round(r.p50)} / ${Math.round(r.p90)} ms`, "num"],
+    ["Uptime", r => pct(Math.min(r.uptime || 0, 1), 0), "num"], ["Disconnects", r => r.disconnects || 0, "num"]],
+    f.feeds || [], "No feed measurements yet (first 5-minute window not finished).");
+  table("tf2", [["Time", r => when(r.ts)], ["Route", r => esc(r.route)], ["Size", r => usd(r.trade_usd, 0), "num"],
+    ["Gross", r => usd(r.gross_usd, 4), "num"], ["Net after gas+bid", r => money(r.net_after_bid_usd), "num"],
+    ["Arrival→ready", r => nz(r.ms, v => `${Math.round(v)} ms`), "num"],
+    ["Open at ready", r => r.still_open == null ? "–" : (r.still_open ? `<span class="tag good">yes</span>` : `<span class="tag warn">no</span>`)],
+    ["Fork result", r => esc(r.sim || "–")], ["Outcome", r => esc(r.outcome || "pending")]],
+    f.recent || [], "No S6 opportunity from free pending trades yet.");
 
   const pp = d.paper;
   document.getElementById("k7").innerHTML = `${money(pp.actual_total)} <small>PAPER profit (not realized), ${pp.executed} executed</small>`;

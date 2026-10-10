@@ -183,13 +183,75 @@ def summary():
     }
 
     analysis = analyse(c)
+    free = free_pipeline(c)
 
     days = {k: strategy_days(c, k) for k in ("s1_funding", "s2_cross", "s3_liquidation", "s4_dex",
                                              "s5_delta_funding", "s6_intrablock")}
     c.close()
     return {"now": now, "started": started, "run_days": run_days, "days": days, "usd_inr": USD_INR,
             "bots": bots, "funding": funding, "cross": cross, "liq": liq, "dex": dex, "xfund": xfund,
-            "intra": intra, "paper": paper, "analysis": analysis}
+            "intra": intra, "paper": paper, "analysis": analysis, "free": free}
+
+
+def free_pipeline(c):
+    """S6 on FREE public pending trades through the production PAPER path - ONLY data since that pipeline started
+    (the multi-feed collector, 10 Oct). Nothing older is mixed in."""
+    has = lambda t: c.execute("SELECT name FROM sqlite_master WHERE name=?", (t,)).fetchone()
+    out = {"since": None, "hours": 0.0, "feeds": [], "unique": 0, "multi_share": 0.0, "router": 0, "decoded": 0,
+           "touching": 0, "opps_feed": 0, "acc_n": 0, "acc_ok": 0, "s6": None, "recent": []}
+    if not has("mempool_feed_window"):
+        return out
+    span = c.execute("SELECT MIN(ts - window_s), MAX(ts) FROM mempool_feed_window").fetchone()
+    if not span[0]:
+        return out
+    out["since"], out["hours"] = span[0], (span[1] - span[0]) / 3600
+    for name, msgs, firsts, only, conn_s, disc in c.execute(
+            "SELECT feed, SUM(msgs), SUM(firsts), SUM(only_here), SUM(connected_s), SUM(disconnects) "
+            "FROM mempool_feed_window GROUP BY feed ORDER BY SUM(firsts) DESC"):
+        lat = c.execute("SELECT lat_p50_ms, lat_p90_ms, lat_n FROM mempool_feed_window WHERE feed=? AND lat_n>0",
+                        (name,)).fetchall()
+        w = sum(x[2] for x in lat) or 1
+        out["feeds"].append({"name": name, "msgs": msgs, "firsts": firsts, "only": only,
+                             "p50": sum(x[0] * x[2] for x in lat) / w if lat else None,
+                             "p90": sum(x[1] * x[2] for x in lat) / w if lat else None,
+                             "uptime": (conn_s or 0) / max(span[1] - span[0], 1), "disconnects": disc})
+    m = c.execute("SELECT SUM(n_all), SUM(n_router), SUM(n_decoded), SUM(n_touching), SUM(n_opps), "
+                  "SUM(CASE WHEN mask LIKE '%+%' THEN n_all END) FROM mempool_mask_window").fetchone()
+    out.update(unique=m[0] or 0, router=m[1] or 0, decoded=m[2] or 0, touching=m[3] or 0, opps_feed=m[4] or 0,
+               multi_share=(m[5] or 0) / max(m[0] or 0, 1))
+    if has("pending_accuracy"):
+        a = c.execute("SELECT COUNT(*), SUM(rel_error < 1e-4) FROM pending_accuracy WHERE rel_error IS NOT NULL").fetchone()
+        out["acc_n"], out["acc_ok"] = a[0] or 0, a[1] or 0
+    if has("live_trades") and "plan_json" in {r[1] for r in c.execute("PRAGMA table_info(live_trades)")}:
+        rows = [dict(r) for r in c.execute(
+            "SELECT * FROM live_trades WHERE plan_json LIKE '%\"trigger_source\": \"public\"%' ORDER BY id DESC")]
+        plans = [json.loads(r["plan_json"]) for r in rows]
+        still = [p for p in plans if p.get("still_open_at_ready")]
+        lat = sorted(p["ms_arrival_to_ready"] for p in plans if p.get("ms_arrival_to_ready") is not None)
+        outcomes = Counter(r.get("outcome") or "pending / unknown" for r in rows)
+        paper_rows = [r for r, p in zip(rows, plans) if r.get("sim_status") == "SUCCEEDED" and p.get("still_open_at_ready")]
+        untaken = sum(1 for r, p in zip(rows, plans) if p.get("still_open_at_ready")
+                      and (r.get("outcome") or "").startswith("trigger included, gap not taken"))
+        out["s6"] = {"opps": len(rows), "would_trade": sum(r["would_trade"] for r in rows),
+                     "still_open": len(still), "checked": sum(1 for p in plans if p.get("still_open_at_ready") is not None),
+                     "lat_p50": lat[len(lat) // 2] if lat else None, "lat_p90": lat[int(0.9 * (len(lat) - 1))] if lat else None,
+                     "untaken": untaken, "outcomes": outcomes.most_common(5),
+                     "theoretical": sum(r["gross_usd"] - r["gas_usd"] for r in rows),
+                     "paper": sum(r["sim_net_usd"] or 0 for r in paper_rows), "paper_n": len(paper_rows),
+                     "sim": Counter(r.get("sim_status") or "not run" for r in rows).most_common()}
+        out["recent"] = [{"ts": r["ts"], "route": r["route"], "trade_usd": r["trade_usd"], "gross_usd": r["gross_usd"],
+                          "net_after_bid_usd": r["net_after_bid_usd"], "ms": p.get("ms_arrival_to_ready"),
+                          "still_open": p.get("still_open_at_ready"), "outcome": r.get("outcome"),
+                          "sim": r.get("sim_status"), "would_trade": r["would_trade"]}
+                         for r, p in list(zip(rows, plans))[:20]]
+    s6 = out["s6"] or {}
+    proven = out["hours"] >= 24 and s6.get("untaken", 0) > 0 and s6.get("paper", 0) > 0
+    out["verdict"] = ("PROVEN on this data" if proven else
+                      "NOT PROVEN yet - " + ("measuring (under 24 h); " if out["hours"] < 24 else "")
+                      + ("no opportunity found yet" if not s6.get("opps") else
+                         "no opportunity was still open at paper-ready and untaken" if not s6.get("untaken")
+                         else "no positive paper profit")).rstrip("; ")
+    return out
 
 
 HOST = os.environ.get("DASHBOARD_HOST", "127.0.0.1")       # 0.0.0.0 = reachable from outside (needs a password)
