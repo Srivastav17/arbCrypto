@@ -147,6 +147,36 @@ def leg_prices(side, d, o, closing=False):
     return (d["ask"] if buy_base else d["bid"]), (o["bid"] if buy_base else o["ask"])
 
 
+PAPER_LOG = """
+CREATE TABLE IF NOT EXISTS s5_paper_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, event TEXT, position_id INTEGER, coin TEXT, base_ex TEXT,
+    other_ex TEXT, side TEXT, qty REAL, notional_usd REAL, base_price REAL, other_price REAL, fees_usd REAL,
+    funding_usd REAL, pnl_usd REAL, apr REAL, edge REAL, reason TEXT, orders TEXT, inputs TEXT
+);
+"""
+
+
+def paper_log(conn, event, x=None, **f):
+    """RECORD ONLY - never read by the strategy. One row per decision (OPEN / CLOSE / SKIP) with its inputs and the
+    two leg orders the decision implies. There is no LIVE order path for S5: these orders are descriptive."""
+    try:
+        conn.execute(PAPER_LOG)
+        orders = None
+        if f.get("qty") and f.get("side"):
+            long_base = (f["side"] == "long") != (event == "CLOSE")          # closing reverses both legs
+            orders = json.dumps([
+                {"exchange": f["base_ex"], "coin": f["coin"], "side": "buy" if long_base else "sell",
+                 "qty_coin": f["qty"], "ref_price": f.get("base_price"), "type": "taker (filled through book)"},
+                {"exchange": f["other_ex"], "coin": f["coin"], "side": "sell" if long_base else "buy",
+                 "qty_coin": f["qty"], "ref_price": f.get("other_price"), "type": "taker (filled through book)"}])
+        cols = dict(ts=time.time(), event=event, orders=orders,
+                    inputs=json.dumps({k: v for k, v in (x or {}).items()}, default=str), **f)
+        conn.execute(f"INSERT INTO s5_paper_log ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                     list(cols.values()))
+    except Exception as e:                       # recording must never disturb the strategy
+        log.warning("paper log failed: %s", e)
+
+
 def run_cycle(conn, others):
     now = time.time()
     books = {"delta": delta_snapshot(requests.Session()), "binance": others.binance(), "bybit": others.bybit()}
@@ -183,6 +213,11 @@ def run_cycle(conn, others):
                           f"funding gap fell to {earn_h * 8760:.1%} APR", now, p["id"]))
             log.info("CLOSE %s %s-%s/%s pnl=$%.3f funding=$%.3f", p["coin"], p["delta_side"], base,
                      p["other_ex"], mtm, funding)
+            paper_log(conn, "CLOSE", {"base": d, "other": o, "earn_h": earn_h}, position_id=p["id"], coin=p["coin"],
+                      base_ex=base, other_ex=p["other_ex"], side=p["delta_side"], qty=p["qty"],
+                      notional_usd=p["notional_usd"], base_price=dx, other_price=ox, fees_usd=exit_fees,
+                      funding_usd=funding, pnl_usd=mtm, apr=earn_h * 8760,
+                      reason=f"funding gap fell to {earn_h * 8760:.1%} APR")
         else:
             conn.execute("UPDATE xfund_positions SET funding_usd=?, mtm_pnl_usd=?, max_leg_move=?, low_count=?, "
                          "cur_apr=?, last_accrual_ts=? WHERE id=?",
@@ -235,6 +270,9 @@ def run_cycle(conn, others):
         if x["confirmed_apr"] < CFG["entry_apr"] or x["edge"] <= 0 or x["coin"] in held:
             continue
         if x["price_diff"] > CFG["max_price_diff"]:
+            paper_log(conn, "SKIP", x, coin=x["coin"], base_ex=x["base_ex"], other_ex=x["other_ex"],
+                      side=x["delta_side"], apr=x["confirmed_apr"], edge=x["edge"],
+                      reason=f"price difference {x['price_diff']:.2%} > {CFG['max_price_diff']:.2%}")
             continue
         # fill $notional through the real order books: realistic entry prices, reject thin books
         try:
@@ -248,11 +286,17 @@ def run_cycle(conn, others):
         oe = fill_price(ob if long_base else oa, notional)
         if not de or not oe:
             log.info("skip %s %s/%s: book too thin for $%.0f", x["coin"], x["base_ex"], x["other_ex"], notional)
+            paper_log(conn, "SKIP", x, coin=x["coin"], base_ex=x["base_ex"], other_ex=x["other_ex"],
+                      side=x["delta_side"], apr=x["confirmed_apr"], edge=x["edge"],
+                      reason=f"book too thin for ${notional:.0f}")
             continue
         slippage = abs(de / x["de"] - 1) + abs(oe / x["oe"] - 1)
         basis = (oe / de - 1) if long_base else (de / oe - 1)
         if slippage > CFG["max_slippage"] or x["edge"] - x["basis"] + basis <= 0:
             log.info("skip %s %s/%s: slippage %.2f%%", x["coin"], x["base_ex"], x["other_ex"], slippage * 100)
+            paper_log(conn, "SKIP", x, coin=x["coin"], base_ex=x["base_ex"], other_ex=x["other_ex"],
+                      side=x["delta_side"], apr=x["confirmed_apr"], edge=x["edge"],
+                      reason=f"slippage {slippage:.2%} or basis after fill", base_price=de, other_price=oe)
             continue
         x["de"], x["oe"], x["apr"] = de, oe, x["confirmed_apr"]
         slots -= 1
@@ -268,6 +312,10 @@ def run_cycle(conn, others):
         log.info("OPEN %s %s on %s / opposite on %s: gap %.1f%% APR (%s %.4f%%, %s %.4f%% per 8h)",
                  x["coin"], x["delta_side"], x["base_ex"], x["other_ex"], x["apr"] * 100, x["base_ex"],
                  x["delta_rate_8h"] * 100, x["other_ex"], x["other_rate_8h"] * 100)
+        paper_log(conn, "OPEN", dict(x, slippage=slippage), coin=x["coin"], base_ex=x["base_ex"],
+                  other_ex=x["other_ex"], side=x["delta_side"], qty=qty, notional_usd=notional, base_price=x["de"],
+                  other_price=x["oe"], fees_usd=fees, apr=x["apr"], edge=x["edge"], reason="entry rules met",
+                  position_id=conn.execute("SELECT MAX(id) FROM xfund_positions").fetchone()[0])
     conn.commit()
     return len(held), opps[0] if opps else None
 
