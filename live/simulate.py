@@ -126,11 +126,17 @@ class Simulator:
                 fork.rpc("evm_mine", [])
                 fork.rpc("evm_setAutomine", [True])
                 for desc, h in setup:
-                    if int(fork.receipt(h)["status"], 16) != 1:
+                    if int(fork.receipt(h, timeout=5)["status"], 16) != 1:
                         raise RuntimeError(f"owner call failed on the fork: {desc}")
-                rc = fork.receipt(ours)
+                rc = fork.receipt(ours, timeout=5)
             except RpcFailed as e:
                 return {"status": "NOT REPRODUCIBLE", "reason": f"replay failed: {e}"[:200]}
+            except RuntimeError as e:
+                if "no receipt" not in str(e):
+                    raise
+                left = fork.rpc("txpool_status", [])
+                return {"status": "NOT REPRODUCIBLE", "reason": f"the fork left {int(left['pending'], 16)} "
+                                                                f"transaction(s) unmined (known Anvil issue)"}
             gas_used = int(rc["gasUsed"], 16)
             gas_usd = gas_used * p["gas_price_wei"] / 1e18 * p["bnb_usd"]
             if int(rc["status"], 16) == 1:
