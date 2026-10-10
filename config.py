@@ -92,7 +92,10 @@ TRADING = {
     "builder_token": os.environ.get("BLOCKRAZOR_TOKEN", ""),
     "chain_id": 56,
     # real-time detection (live/stream.py)
-    "bsc_wss": os.environ.get("BSC_WSS", ""),                        # paid WebSocket RPC for pool logs
+    # FREE by default: publicnode's free WebSocket streams pool logs AND the public mempool (no account, no cost)
+    "bsc_wss": os.environ.get("BSC_WSS", "wss://bsc-rpc.publicnode.com"),            # live pool tracking
+    "public_mempool": os.environ.get("PUBLIC_MEMPOOL", "true").lower() == "true",     # free pending-trade source
+    "mempool_wss": os.environ.get("MEMPOOL_WSS", "wss://bsc-rpc.publicnode.com"),
     # one or more regional streams, comma-separated, e.g. https://jp-bscscutum.blockrazor.xyz/stream
     "stream_url": os.environ.get("BLOCKRAZOR_STREAM_URL", ""),
     "stream_state": os.environ.get("BLOCKRAZOR_STATE", "true").lower() == "true",   # ask for storage changes
@@ -101,6 +104,8 @@ TRADING = {
     # gas LIMIT of our transaction (only gas USED is paid). Large trades cross many v3 price levels: a PAPER rehearsal
     # of a $107k trade ran out of gas at 600k; fork tests of very large trades used up to 3.2M.
     "gas_limit": int(os.environ.get("GAS_LIMIT", 4_000_000)),
+    # free route pays the builder via gas price = bid / bid_gas_units: never pays more than the bid up to this much gas
+    "bid_gas_units": int(os.environ.get("BID_GAS_UNITS", 1_000_000)),
     "max_bid_bnb": float(os.environ.get("MAX_BID_BNB", 0.01)),       # per-trade bid cap (the contract has its own)
 }
 

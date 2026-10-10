@@ -36,6 +36,7 @@ class PoolTracker:
         self.lock = threading.RLock()
         self.states, self.head, self.synced_at, self.events = None, 0, 0, 0
         self.gas_usd = 0.0
+        self.listeners = []                    # called with every mined pool log
 
     def resync(self):
         url = self.rpc.url
@@ -58,6 +59,11 @@ class PoolTracker:
             s4.apply_log(self.pools, k, lg, self.states)
             self.head = max(self.head, int(lg["blockNumber"], 16))
             self.events += 1
+        for fn in self.listeners:              # e.g. the free mempool's prediction-accuracy check
+            try:
+                fn(lg)
+            except Exception as e:
+                log.warning("log listener: %s", e)
 
     def run(self):
         """Blocking: subscribe, apply every log, resync periodically; reconnect on any failure."""
@@ -147,7 +153,8 @@ class Backrunner:
                                "state": b.get("state"),          # storage changes (stream URL with ?state=true)
                                "proxy_bid": b.get("proxyBidContract"), "refund_address": b.get("refundAddress"),
                                "refund_cfg": int(b.get("refundCfg") or 0),
-                               "txs": [{k: tx.get(k) for k in ("hash", "from", "to", "value", "calldata")}
+                               "source": b.get("source", "private"),   # "public" = free mempool feed
+                               "txs": [{k: tx.get(k) for k in ("hash", "from", "to", "value", "calldata", "raw")}
                                        for tx in b.get("txs", [])]}}
             out.append(opp)
             self.stats["opps"] += 1
@@ -174,17 +181,23 @@ def endpoint_of(url):
 
 
 def run(submit):
-    """Start tracker + every regional stream (configured by BSC_WSS, BLOCKRAZOR_STREAM_URL, BLOCKRAZOR_TOKEN)."""
-    if not (CFG["bsc_wss"] and CFG["stream_url"] and CFG["stream_token"]):
-        log.info("real-time stream off (needs BSC_WSS, BLOCKRAZOR_STREAM_URL, BLOCKRAZOR_TOKEN)")
+    """Real-time pending-trade detection. One pool tracker (BSC_WSS) feeds every source:
+      FREE  - the public mempool (PUBLIC_MEMPOOL=true, default; free WebSocket node), live/pending.py
+      PAID  - BlockRazor private stream, only if BLOCKRAZOR_STREAM_URL + BLOCKRAZOR_TOKEN are ever set."""
+    if not CFG["bsc_wss"]:
+        log.info("real-time detection off (BSC_WSS not set)")
         return
     from common import db, heartbeat
     tracker = PoolTracker(CFG["bsc_wss"])
     threading.Thread(target=tracker.run, daemon=True, name="pool_tracker").start()
     while tracker.states is None:
         time.sleep(0.5)
-    urls = stream_urls()
-    br = Backrunner(tracker, submit, endpoint_of(urls[0]))
+    br = Backrunner(tracker, submit, "")
+    if CFG["public_mempool"]:
+        from live.pending import PublicMempool
+        threading.Thread(target=PublicMempool(tracker, br, CFG["mempool_wss"]).run, daemon=True,
+                         name="public_mempool_loop").start()
+    urls = stream_urls() if (CFG["stream_url"] and CFG["stream_token"]) else []
     seen, order, lock = set(), [], threading.Lock()
 
     def consume(url):
@@ -208,6 +221,8 @@ def run(submit):
     while True:
         time.sleep(30)
         st = br.stats
-        heartbeat(conn, "live_stream", f"{len(urls)} stream(s), head {tracker.head}, {tracker.events} pool events, "
+        heartbeat(conn, "live_stream", f"{len(urls)} paid stream(s), free mempool "
+                                       f"{'on' if CFG['public_mempool'] else 'off'}, head {tracker.head}, "
+                                       f"{tracker.events} pool events, "
                                        f"{st['bundles']} bundles, {st['touching']} touch our pools, "
                                        f"{st['opps']} opportunities")

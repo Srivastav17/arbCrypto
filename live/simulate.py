@@ -101,7 +101,9 @@ class Simulator:
         else:
             trig = opp.get("trigger") or {}
             txs = trig.get("txs") or []
-            if trig.get("state"):                       # storage changes from the stream (?state=true)
+            if txs and all(t.get("raw") for t in txs):  # free public mempool: their exact signed transaction(s)
+                trigger = ("raw", [t["raw"] for t in txs])
+            elif trig.get("state"):                     # storage changes from the paid stream (?state=true)
                 trigger = ("state", trig["state"])
             elif txs and all(t.get("from") and t.get("calldata") is not None and t.get("to") for t in txs):
                 trigger = ("impersonate", txs)

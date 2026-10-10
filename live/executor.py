@@ -107,8 +107,6 @@ class LiveExecutor:
             miss.append("contract (ARB_CONTRACT)")
         if self.wallet is None:
             miss.append("executor key (EXECUTOR_KEYSTORE)")
-        if not self.builders:
-            miss.append("builder adapter")
         return miss
 
     @staticmethod
@@ -164,18 +162,23 @@ class LiveExecutor:
         extra = []
         if pa["kind"] == "v2" and pa["dex"] not in FLASH_V2_DEXES:
             extra.append(f"leg A on {pa['dex']} cannot be flash-swapped by the contract")
-        setup = self.setup_missing()
+        trig = opp.get("trigger") or {}
+        builder = builders.for_trigger(trig, self.builders) if trig.get("hash") else None
+        setup = self.setup_missing() + (["builder adapter"] if trig.get("hash") and builder is None else [])
         d = risk.decide(opp, CFG, now, self.daily_loss(conn), self.failures_in_row(conn), setup, extra)
         dec, x, y = self.pools.dec, e["x"], e["y"]
         min_profit_usd = d.numbers["gas_usd"] + d.numbers["bid_usd"] + CFG["min_net_profit_usd"]
         min_profit = int(min_profit_usd / e["x_usd"] * 10 ** dec[x])
         target = opp.get("target_block", opp["block"] + 1)
         max_block = min(target + CFG["deadline_blocks"] - 1, opp.get("max_block", target + CFG["deadline_blocks"]))
-        trig = opp.get("trigger") or {}
-        bid = NO_BID
-        if trig.get("proxy_bid") and e["bnb_usd"]:
-            bid_wei = int(min(d.numbers["bid_usd"] / e["bnb_usd"], CFG["max_bid_bnb"]) * 1e18)
+        bid, gas_price = NO_BID, int(CFG["gas_price_gwei"] * 1e9)
+        bid_wei = int(min(d.numbers["bid_usd"] / e["bnb_usd"], CFG["max_bid_bnb"]) * 1e18) if e["bnb_usd"] else 0
+        if trig.get("proxy_bid"):                      # paid private stream: bid paid inside the contract (proxyBid)
             bid = (trig["proxy_bid"], trig["refund_address"], int(trig["refund_cfg"]), bid_wei)
+        elif trig.get("source") == "public":           # free route: builder paid through our gas price
+            # spread the bid over a CONSERVATIVE gas figure: total paid (gas used x price) never exceeds the planned
+            # bid for any trade up to bid_gas_units gas (large trades were seen using ~1M); smaller trades bid less
+            gas_price = max(gas_price, bid_wei // CFG["bid_gas_units"])
         p = {"strategy": "S6", "opp_id": opp_id(opp), "source": "pending" if trig.get("hash") else "post-block",
              "detected_at": opp["detected_at"], "planned_at": now, "block": opp["block"],
              "tx_index": opp["tx_index"], "trigger_hash": opp["tx_hash"], "target_block": target,
@@ -192,7 +195,10 @@ class LiveExecutor:
                                                                              "b": e.get("state_b")},
              "would_trade": d.would_trade, "trade_reasons": d.trade_reasons, "setup_missing": setup,
              "contract": CFG["contract"] or None, "executor": self.wallet.address if self.wallet else None,
-             "nonce": None, "gas_price_wei": int(CFG["gas_price_gwei"] * 1e9), "gas_limit": CFG["gas_limit"],
+             "trigger_source": trig.get("source") if trig.get("hash") else None,
+             "bid_method": "proxyBid in contract" if trig.get("proxy_bid") else (
+                 "gas price" if trig.get("source") == "public" else None),
+             "nonce": None, "gas_price_wei": gas_price, "gas_limit": CFG["gas_limit"],
              "calldata": None, "raw_tx": None, "tx_hash": None, "builder": None, "request": None}
         if self.wallet is not None and CFG["contract"]:
             p["calldata"] = execute_v2_data(DEX["tokens"][x], p["amount_in_raw"], arb.leg(pa), arb.leg(pb),
@@ -204,16 +210,18 @@ class LiveExecutor:
                 "chainId": CFG["chain_id"]})
             p["raw_tx"] = "0x" + signed.raw_transaction.hex().removeprefix("0x")
             p["tx_hash"] = "0x" + signed.hash.hex().removeprefix("0x")
-            b = self.pick_builder(trig)
-            if b is not None and trig.get("hash"):
-                p["builder"], p["_request"] = b.name, b.request(trig["hash"], p["raw_tx"], max_block)
-                p["request"] = redact(p["_request"])
+            if builder is not None:
+                try:
+                    p["builder"], p["_builder"] = builder.name, builder
+                    p["_request"] = builder.request(trig, p["raw_tx"], max_block)
+                    p["request"] = redact(p["_request"])
+                except builders.BuilderError as err:
+                    p["setup_missing"] = p["setup_missing"] + [f"builder request: {err}"]
         return p
 
     def pick_builder(self, trig):
-        """The builder at the endpoint the pending trade came from (BlockRazor requires the same domain)."""
-        same = [b for b in self.builders if b.url == (trig.get("endpoint") or "").rstrip("/")]
-        return (same or self.builders or [None])[0]
+        """The builder a LIVE send would use for this trigger (kept for callers/tests)."""
+        return builders.for_trigger(trig, self.builders)
 
     def dispatch(self, p):
         """The ONLY step that differs between PAPER and LIVE. Returns (dispatch text, status, bundle id)."""
@@ -224,7 +232,7 @@ class LiveExecutor:
         ok, why = broadcast.live_allowed()
         if not ok:
             return f"PAPER: would send, not sent ({why})", "would trade", ""
-        b = next(b for b in self.builders if b.name == p["builder"])
+        b = p["_builder"]
         try:
             with broadcast.permit("S6 backrun"):
                 bundle_id = b.post(p["_request"])

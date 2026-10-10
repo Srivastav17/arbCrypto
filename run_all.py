@@ -74,11 +74,11 @@ def start_live_executor():
     ex = LiveExecutor()
     SINKS.append(ex.submit)
     threading.Thread(target=supervise, args=("live", ex.main), daemon=True).start()
-    if TRADING["bsc_wss"] and TRADING["stream_url"] and TRADING["stream_token"]:   # real-time backrun detection
+    if TRADING["bsc_wss"]:          # real-time backrun detection: free public mempool (+ paid stream if configured)
         from live import stream
         threading.Thread(target=supervise, args=("stream", lambda: stream.run(ex.submit)), daemon=True).start()
     else:
-        log.info("real-time stream off (needs BSC_WSS, BLOCKRAZOR_STREAM_URL, BLOCKRAZOR_TOKEN)")
+        log.info("real-time detection off (BSC_WSS empty)")
     log.info("live executor started in %s mode (TRADING_ENABLED=%s)", TRADING["mode"], TRADING["enabled"])
 
 

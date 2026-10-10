@@ -223,7 +223,7 @@ def t11_blockrazor_request_format():
     saved = dict(TRADING)
     try:
         b = builders.BlockRazor(fb.url, token="tok")
-        req = b.request("0x" + "ab" * 32, "0xf86b", 101)
+        req = b.request({"hash": "0x" + "ab" * 32}, "0xf86b", 101)
         assert req["json"]["params"][0] == {"hash": "0x" + "ab" * 32, "txs": ["0xf86b"], "revertingTxHashes": [],
                                             "maxBlockNumber": 101}, req
         try:
@@ -245,7 +245,7 @@ def t11_blockrazor_request_format():
         TRADING.update(mode="LIVE", enabled=True, kill_file=os.path.join(TMP, "KILL"))
         b = builders.BlockRazor(fb.url)
         with broadcast.permit("test"):
-            b.post(b.request("0x" + "ab" * 32, "0xf86b", 101))
+            b.post(b.request({"hash": "0x" + "ab" * 32}, "0xf86b", 101))
         raise AssertionError("an error reply was not raised")
     except builders.BuilderError as e:
         assert "nonce too low" in str(e)
@@ -301,7 +301,9 @@ def t13_paper_vs_live_equivalence():
             finally:
                 restore(saved)
         ref = plans[("PAPER", False)]
-        bad = {k: [f for f in ref if plans[k][f] != ref[f]] for k in plans}
+        # every recorded field; internal objects ("_...") are compared through the exact request they built
+        bad = {k: [f for f in ref if not f.startswith("_") and plans[k][f] != ref[f]]
+               + (["_request"] if plans[k]["_request"] != ref["_request"] else []) for k in plans}
         bad = {k: v for k, v in bad.items() if v}
         assert not bad, f"BUG: plan differs between modes in fields {bad}"
         assert len(fb.got) == 1, f"expected exactly one transmission (LIVE+enabled), got {len(fb.got)}"
@@ -382,7 +384,7 @@ def t16_streams_and_builder_from_config():
         assert lx.LiveExecutor.builder_urls() == ["blockrazor=https://jp-bscscutum.blockrazor.xyz",
                                                    "blockrazor=https://us-bscscutum.blockrazor.xyz"]
         ex = lx.LiveExecutor()
-        assert ex.pick_builder({"endpoint": "https://us-bscscutum.blockrazor.xyz"}).url == \
+        assert ex.pick_builder({"endpoint": "https://us-bscscutum.blockrazor.xyz", "hash": "0x1"}).url == \
             "https://us-bscscutum.blockrazor.xyz", "bundle must go to the domain the pending trade came from"
     finally:
         restore(saved)
