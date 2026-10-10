@@ -12,7 +12,7 @@ from live import feeds  # noqa: E402
 def collector():
     processed = []
 
-    def on_first(tx):
+    def on_first(tx, first_seen=None):
         processed.append(tx["hash"])
         return {"router": tx.get("router", False), "decoded": tx.get("router", False),
                 "touching": tx.get("touch", False), "opps": tx.get("opps", 0)}

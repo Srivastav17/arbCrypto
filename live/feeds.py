@@ -110,7 +110,7 @@ class MultiFeed:
 
     def process(self, rec, tx):
         try:
-            rec["flags"] = self.on_first(tx) or {}
+            rec["flags"] = self.on_first(tx, rec["t0"]) or {}        # t0 = first-seen time on the fastest feed
         except Exception as e:
             log.warning("processing %s: %s", tx.get("hash"), e)
 

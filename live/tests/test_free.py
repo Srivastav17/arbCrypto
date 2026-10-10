@@ -151,8 +151,32 @@ def t6_executor_free_route_paper_vs_live():
         fb.close()
 
 
+def t7_still_open_at_ready():
+    import time as _t
+    ex, conn, saved = tl.executor("PAPER", True)
+    try:
+        out = []
+        for recheck, receipt, expect in (((0.4, 100), None, True),        # same head, route still profitable
+                                         ((None, 100), None, False),      # gap gone on the latest state
+                                         ((0.4, 101), {"status": "0x1"}, False)):   # a block passed, trigger mined
+            o = tl.opp()
+            o.update(detected_at=_t.time() - 0.05, arrived_at=_t.time() - 0.08, detect_head=100,
+                     _recheck=lambda r=recheck: r)
+            o["trigger"]["txs"] = [{"hash": "0xtrig"}]
+            ex.rpc = type("R", (), {"call": staticmethod(
+                lambda m, prm, rc=receipt, **k: rc if m == "eth_getTransactionReceipt" else "0x7")})()
+            p = ex.plan(conn, o, _t.time())
+            ex.measure_ready(p, o)
+            assert p["still_open_at_ready"] is expect, (recheck, receipt, p["still_open_at_ready"])
+            assert p["ms_arrival_to_ready"] >= p["ms_detect_to_ready"] >= 0 and p["ms_arrival_to_detect"] >= 25
+            out.append(p["still_open_at_ready"])
+        return f"open / gap gone / trigger already mined -> {out}; arrival->detect->ready timings recorded"
+    finally:
+        tl.restore(saved)
+
+
 TESTS = [t1_decode_v2_router, t2_decode_v3_and_multicall, t3_raw_transaction_rebuilt, t4_v3_state_matches_s6_walk,
-         t5_free_builder_request, t6_executor_free_route_paper_vs_live]
+         t5_free_builder_request, t6_executor_free_route_paper_vs_live, t7_still_open_at_ready]
 
 
 def main():

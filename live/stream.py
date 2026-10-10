@@ -128,19 +128,9 @@ class Backrunner:
         if any(lg["topics"][0] in (s4.MINT, s4.BURN) for lg in logs):
             self.stats["skipped_liquidity"] += 1     # would change the shared tick maps; rare for swaps
             return []
-        with t.lock:                                  # tick maps must not change while we price
-            if t.states is None:
-                return []
-            states = [dict(s) if s else None for s in t.states]
-            touched = set()
-            for lg in logs:
-                k = t.index[lg["address"].lower()]
-                if states[k] is None:
-                    continue
-                s4.apply_log(t.pools, k, dict(lg, blockNumber=hex(b.get("nextBlockNumber", t.head + 1))), states)
-                touched.add(t.pair_of[k])
-            px = s4.usd_prices(t.pools, states)
-            gaps = s4.evaluate(t.pools, states, px, t.gas_usd, touched) if touched and "WBNB" in px else {}
+        gaps, head = self.price(b, logs)
+        if gaps is None:
+            return []
         out, now = [], time.time()
         for pair, lst in gaps.items():
             best = max((g for g in lst if g["net_usd"] > 0), key=lambda g: g["net_usd"], default=None)
@@ -148,6 +138,10 @@ class Backrunner:
                 continue
             nxt = int(b.get("nextBlockNumber") or t.head + 1)
             opp = {"block": nxt - 1, "tx_index": None, "tx_hash": b.get("hash"), "gap": best, "detected_at": now,
+                   "arrived_at": b.get("arrived_at", now), "decoded_at": b.get("decoded_at", now),
+                   "detect_head": head,
+                   # measurement only: the same S6 calculation again on the LATEST pool state (used at paper-ready)
+                   "_recheck": (lambda route=best["route"], bb=b, lg=logs: self.recheck(bb, lg, route)),
                    "target_block": nxt, "max_block": int(b.get("maxBlockNumber") or nxt),
                    "trigger": {"hash": b.get("hash"), "endpoint": endpoint or self.endpoint,
                                "state": b.get("state"),          # storage changes (stream URL with ?state=true)
@@ -160,6 +154,32 @@ class Backrunner:
             self.stats["opps"] += 1
             self.submit(opp)
         return out
+
+    def price(self, b, logs):
+        """The pending trade's logs applied to a copy of the live state, priced with S6's evaluate().
+        Returns (gaps by pair, head) or (None, head)."""
+        t = self.t
+        with t.lock:                                  # tick maps must not change while we price
+            if t.states is None:
+                return None, t.head
+            states = [dict(s) if s else None for s in t.states]
+            touched = set()
+            for lg in logs:
+                k = t.index[lg["address"].lower()]
+                if states[k] is None:
+                    continue
+                s4.apply_log(t.pools, k, dict(lg, blockNumber=hex(b.get("nextBlockNumber", t.head + 1))), states)
+                touched.add(t.pair_of[k])
+            px = s4.usd_prices(t.pools, states)
+            gaps = s4.evaluate(t.pools, states, px, t.gas_usd, touched) if touched and "WBNB" in px else {}
+            return gaps, t.head
+
+    def recheck(self, b, logs, route):
+        """Is the SAME route still profitable if the trigger lands now, on the latest pool state?
+        Returns (net_usd or None, head now)."""
+        gaps, head = self.price(b, logs)
+        same = [g for lst in (gaps or {}).values() for g in lst if g["route"] == route]
+        return (max(g["net_usd"] for g in same) if same else None), head
 
 
 def stream_urls():

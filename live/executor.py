@@ -247,6 +247,7 @@ class LiveExecutor:
     def handle(self, conn, opp):
         self.stats["seen"] += 1
         p = self.plan(conn, opp, time.time())
+        self.measure_ready(p, opp)                    # measurement only - same in PAPER and LIVE
         self.stats["would_trade"] += p["would_trade"]
         how, status, bundle_id = self.dispatch(p)
         row_id = self.record(conn, p, how, status, bundle_id)
@@ -255,6 +256,30 @@ class LiveExecutor:
         log.info("%s %s %s net after bid $%.4f: %s | %s", CFG["mode"], status.upper(), p["route"],
                  p["net_after_bid_usd"], "; ".join(p["trade_reasons"] + p["setup_missing"]) or "all checks passed",
                  how)
+
+    def measure_ready(self, p, opp):
+        """At the moment the transaction is ready to send (signed, request built): timing from the pending trade's
+        arrival, and whether the opportunity is STILL open - the same S6 calculation on the latest pool state, and
+        the trigger not yet mined."""
+        now = time.time()
+        arrived = opp.get("arrived_at", opp["detected_at"])
+        p.update(arrived_at=arrived, decoded_at=opp.get("decoded_at"), ready_at=now,
+                 ms_arrival_to_detect=round((opp["detected_at"] - arrived) * 1000, 1),
+                 ms_detect_to_ready=round((now - opp["detected_at"]) * 1000, 1),
+                 ms_arrival_to_ready=round((now - arrived) * 1000, 1),
+                 still_open_at_ready=None, ready_net_usd=None, trigger_mined_at_ready=None)
+        recheck = opp.get("_recheck")
+        if recheck is None:
+            return
+        try:
+            net, head = recheck()
+            mined = False
+            if head > opp.get("detect_head", head) and p.get("trigger_txs"):   # a block passed: did the trigger land?
+                mined = bool(self.rpc.call("eth_getTransactionReceipt", [p["trigger_txs"][-1]]))
+            p.update(ready_net_usd=net, trigger_mined_at_ready=mined,
+                     still_open_at_ready=bool(net is not None and net > 0 and not mined))
+        except Exception as e:
+            p["ready_check_error"] = str(e)[:120]
 
     def record(self, conn, p, how, status, bundle_id):
         stored = {k: v for k, v in p.items() if not k.startswith("_")}

@@ -288,9 +288,10 @@ class PublicMempool:
         self.lock = threading.Lock()
         tracker.listeners.append(self.on_mined_log)
 
-    def on_pending(self, tx):
-        """Process one pending transaction (first sighting). Returns what it was, for the feed coverage records:
-        {"router", "decoded", "touching", "opps"}."""
+    def on_pending(self, tx, arrived_at=None):
+        """Process one pending transaction (first sighting; arrived_at = first-seen time on the fastest feed).
+        Returns what it was, for the feed coverage records: {"router", "decoded", "touching", "opps"}."""
+        arrived_at = arrived_at or time.time()
         self.stats["pending"] += 1
         flags = {"router": False, "decoded": False, "touching": False, "opps": 0}
         router = ROUTERS.get((tx.get("to") or "").lower())
@@ -324,6 +325,7 @@ class PublicMempool:
                 for k in sorted(self.pending_pred, key=lambda k: self.pending_pred[k][0])[:1000]:
                     del self.pending_pred[k]
         bundle = {"hash": tx["hash"], "source": "public", "nextBlockNumber": head + 1, "maxBlockNumber": head + 2,
+                  "arrived_at": arrived_at, "decoded_at": time.time(),
                   "txs": [{"hash": tx["hash"], "from": tx.get("from"), "to": tx.get("to"), "value": tx.get("value"),
                            "calldata": tx.get("input"), "raw": raw, "logs": logs}]}
         flags["opps"] = len(self.br.on_bundle(bundle, FREE_BUILDER))
