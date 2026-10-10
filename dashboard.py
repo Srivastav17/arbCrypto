@@ -2,7 +2,10 @@
 
 Started automatically by run_all.py; can also run alone: python dashboard.py
 """
+import base64
+import hmac
 import json
+import os
 import statistics
 import time
 from collections import Counter
@@ -189,8 +192,34 @@ def summary():
             "intra": intra, "paper": paper, "analysis": analysis}
 
 
+HOST = os.environ.get("DASHBOARD_HOST", "127.0.0.1")       # 0.0.0.0 = reachable from outside (needs a password)
+USER = os.environ.get("DASHBOARD_USER", "admin")
+PASSWORD_FILE = os.environ.get("DASHBOARD_PASSWORD_FILE", "")
+
+
+def load_password():
+    if not PASSWORD_FILE:
+        return ""
+    with open(PASSWORD_FILE, encoding="utf-8") as f:
+        return f.read().strip()
+
+
 class Handler(BaseHTTPRequestHandler):
+    expected = None                                         # "Basic <base64(user:password)>" or None (no login)
+
+    def authorized(self):
+        if self.expected is None:
+            return True
+        if hmac.compare_digest(self.headers.get("Authorization", ""), self.expected):
+            return True
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="arb dashboard"')
+        self.end_headers()
+        return False
+
     def do_GET(self):
+        if not self.authorized():
+            return
         if self.path.startswith("/api/summary"):
             body = json.dumps(summary()).encode()
             ctype = "application/json"
@@ -212,8 +241,13 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     init_db()
-    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    log.info("dashboard on http://localhost:%d", PORT)
+    password = load_password()
+    if HOST not in ("127.0.0.1", "localhost") and not password:
+        raise SystemExit(f"refusing to serve the dashboard on {HOST} without a password (DASHBOARD_PASSWORD_FILE)")
+    if password:
+        Handler.expected = "Basic " + base64.b64encode(f"{USER}:{password}".encode()).decode()
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    log.info("dashboard on http://%s:%d (%s)", HOST, PORT, "password protected" if password else "no login, local only")
     server.serve_forever()
 
 
