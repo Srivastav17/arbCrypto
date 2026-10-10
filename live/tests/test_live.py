@@ -6,11 +6,13 @@ import tempfile
 import time
 import traceback
 
-from eth_account import Account
+os.environ.setdefault("ARB_LOG", "live_tests")   # keep test output out of the production live_exec.log
 
-from config import TRADING
-from live import builders, risk
-from live import executor as lx
+from eth_account import Account  # noqa: E402
+
+from config import TRADING  # noqa: E402
+from live import builders, risk  # noqa: E402
+from live import executor as lx  # noqa: E402
 
 TMP = tempfile.mkdtemp()
 

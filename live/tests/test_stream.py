@@ -11,10 +11,12 @@ import sys
 import time
 import traceback
 
-from eth_abi import encode
+os.environ.setdefault("ARB_LOG", "live_tests")   # keep test output out of the production logs
 
-import s4_dex as s4
-from live import stream
+from eth_abi import encode  # noqa: E402
+
+import s4_dex as s4  # noqa: E402
+from live import stream  # noqa: E402
 
 WSS = os.environ.get("BSC_WSS", "wss://bsc-rpc.publicnode.com")
 T = None
