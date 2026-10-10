@@ -65,10 +65,10 @@ def start_paper_executor():
 
 
 def start_live_executor():
-    """Shadow / live execution (live/). Not started in PAPER mode; sends nothing unless every switch allows it."""
+    """Strategy 6 production execution path (live/). Runs in PAPER and LIVE; only LIVE + TRADING_ENABLED can send."""
     from config import TRADING
-    if TRADING["mode"] not in ("SHADOW", "LIVE"):
-        log.info("live executor off (TRADING_MODE=%s)", TRADING["mode"])
+    if TRADING["mode"] not in ("PAPER", "LIVE"):
+        log.warning("live executor off: unknown TRADING_MODE=%s (use PAPER or LIVE)", TRADING["mode"])
         return
     from live.executor import LiveExecutor
     ex = LiveExecutor()

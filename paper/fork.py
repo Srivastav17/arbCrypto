@@ -113,6 +113,12 @@ class Fork:
         self._assert_local()
         return self.rpc("eth_sendRawTransaction", [raw_hex])
 
+    def send_tx(self, tx):
+        """Unsigned transaction from an IMPERSONATED account (fork only, e.g. replaying a pending trade)."""
+        check_paper_mode()
+        self._assert_local()
+        return self.rpc("eth_sendTransaction", [tx])
+
     def send(self, wallet, to, data, gas, gas_price, value=0):
         """Sign with the throwaway wallet and send to the LOCAL fork. Returns the receipt."""
         nonce = int(self.rpc("eth_getTransactionCount", [wallet.address, "pending"]), 16)

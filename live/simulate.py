@@ -1,0 +1,191 @@
+"""Execution check of the EXACT transaction LIVE would send, on a local fork (Anvil, 127.0.0.1, fake funds only).
+
+For every plan with a signed transaction, the same raw bytes are executed on a fork placed where LIVE would place
+them - directly behind the transaction that opened the gap (a backrun):
+  post-block opportunity: fork at block B-1, replay block B's transactions up to the trigger with their original
+                          signed bytes, add OUR raw transaction, mine them as one block.
+  pending opportunity:    fork at the head, replay the pending trigger transaction (only possible when the stream
+                          disclosed its from/to/calldata), add OUR raw transaction, mine them as one block.
+The receipt shows whether LIVE's transaction would succeed or revert, its gas, and its real profit (Executed event).
+
+Contract on the fork:
+  deployed on mainnet -> the real contract, real owner settings, real BNB float are used unchanged.
+  not deployed yet    -> it is deployed at ARB_CONTRACT (the address `python -m live.deploy plan` predicts) from the
+                         executor's address, and the owner settings are applied with the SAME calldata
+                         live/deploy.py prints for the cold wallet. Recorded as an assumption on every result.
+Anything the fork had to supply that mainnet lacks (executor BNB for gas, contract BNB for the bid) is recorded as a
+finding - it would make the LIVE transaction fail.
+This is an audit: it never influences the trade decision, and it can never broadcast (paper/fork.py + live/broadcast).
+"""
+import queue
+import threading
+import time
+
+from eth_abi import encode
+from eth_utils import keccak, to_checksum_address
+
+from common import Rpc, db, get_logger
+from config import PAPER, TRADING as CFG
+from live import deploy
+from live.executor import GAS_LIMIT, parse_executed_v2
+from paper import arb
+from paper.fork import Fork, RpcFailed
+
+log = get_logger("live_sim")
+PORT = 8549                     # paper executor 8546, tests 8547, diagnostics 8548
+PLACEHOLDER_OWNER = "0x000000000000000000000000000000000000dEaD"
+
+
+def create_address(sender, nonce):
+    """Address of a contract deployed by `sender` with `nonce` (CREATE)."""
+    def rlp_int(n):
+        if n == 0:
+            return b"\x80"
+        b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+        return b if (len(b) == 1 and b[0] < 0x80) else bytes([0x80 + len(b)]) + b
+    a = bytes.fromhex(sender[2:].lower())
+    body = bytes([0x80 + 20]) + a + rlp_int(nonce)
+    return to_checksum_address(keccak(bytes([0xc0 + len(body)]) + body)[12:])
+
+
+class Simulator:
+    def __init__(self, pools):
+        self.pools = pools
+        self.q = queue.Queue(maxsize=100)
+        self.rpc = Rpc(",".join(PAPER["fork_rpcs"]))   # read-only fork sources, off the detector's nodes
+
+    def start(self):
+        if not PAPER.get("anvil"):
+            raise RuntimeError("anvil not configured")
+        threading.Thread(target=self.run, daemon=True, name="live_sim").start()
+
+    def submit(self, row_id, plan, opp):
+        try:
+            self.q.put_nowait((row_id, plan, opp))
+        except queue.Full:
+            log.warning("simulation queue full - plan %s not simulated", plan["opp_id"])
+
+    def run(self):
+        conn = db()
+        while True:
+            row_id, plan, opp = self.q.get()
+            t0 = time.time()
+            try:
+                res = self.simulate(plan, opp)
+            except Exception as e:
+                res = {"status": "ERROR", "reason": str(e)[:200]}
+            res["latency"] = time.time() - t0
+            conn.execute("UPDATE live_trades SET sim_status=?, sim_reason=?, sim_gas_used=?, sim_profit_tokens=?, "
+                         "sim_net_usd=?, sim_latency_s=? WHERE id=?",
+                         (res["status"], res.get("reason", ""), res.get("gas_used"), res.get("profit_tokens"),
+                          res.get("net_usd"), res["latency"], row_id))
+            conn.commit()
+            log.info("SIM %s %s: %s %s", plan["opp_id"], plan["route"], res["status"], res.get("reason", ""))
+
+    # ------------------------------------------------------------------------------------------
+    def simulate(self, p, opp):
+        if not p["raw_tx"]:
+            return {"status": "NOT SIMULATED", "reason": "no signed transaction (contract/key not configured)"}
+        head = int(self.rpc.call("eth_blockNumber", []), 16)
+        if p["source"] == "post-block":
+            fork_block = p["block"] - 1
+            if head - fork_block > PAPER["max_state_age_blocks"]:
+                return {"status": "NOT REPRODUCIBLE", "reason": f"block {fork_block} is {head - fork_block} blocks old"}
+            block = self.rpc.call("eth_getBlockByNumber", [hex(p["block"]), False])
+            hashes = block["transactions"][:p["tx_index"] + 1]
+            raws = self.rpc.batch([("eth_getRawTransactionByHash", [h]) for h in hashes])
+            if any(not r for r in raws):
+                return {"status": "NOT REPRODUCIBLE", "reason": "raw transaction unavailable"}
+            trigger, ts, coinbase = ("raw", raws), int(block["timestamp"], 16), block["miner"]
+        else:
+            txs = (opp.get("trigger") or {}).get("txs") or []
+            if not txs or any(not (t.get("from") and t.get("calldata") is not None and t.get("to")) for t in txs):
+                return {"status": "NOT REPRODUCIBLE",
+                        "reason": "stream did not disclose the trigger's from/to/calldata (cannot replay it)"}
+            fork_block, trigger, ts, coinbase = head, ("impersonate", txs), None, None
+        notes = []
+        with Fork(block=fork_block, port=PORT) as fork:
+            fork.rpc("evm_setAutomine", [False])       # everything below lands in ONE block, like the real one
+            setup = self.prepare_contract(fork, p, notes)
+            self.prepare_balances(fork, p, notes)
+            if ts:
+                fork.rpc("evm_setNextBlockTimestamp", [ts])
+                fork.rpc("anvil_setCoinbase", [coinbase])
+            fork.prepare_block_building()
+            try:
+                if trigger[0] == "raw":
+                    for raw in trigger[1]:
+                        fork.send_raw(raw)
+                else:
+                    for t in trigger[1]:
+                        fork.rpc("anvil_impersonateAccount", [t["from"]])
+                        fork.set_native(t["from"], 10 ** 21)
+                        fork.send_tx({"from": t["from"], "to": t["to"], "data": t["calldata"],
+                                      "value": t.get("value") or "0x0", "gas": hex(3_000_000)})
+                ours = fork.send_raw(p["raw_tx"])                # the EXACT bytes LIVE would send
+                fork.rpc("evm_mine", [])
+                fork.rpc("evm_setAutomine", [True])
+                for desc, h in setup:
+                    if int(fork.receipt(h)["status"], 16) != 1:
+                        raise RuntimeError(f"owner call failed on the fork: {desc}")
+                rc = fork.receipt(ours)
+            except RpcFailed as e:
+                return {"status": "NOT REPRODUCIBLE", "reason": f"replay failed: {e}"[:200]}
+            gas_used = int(rc["gasUsed"], 16)
+            gas_usd = gas_used * p["gas_price_wei"] / 1e18 * p["bnb_usd"]
+            if int(rc["status"], 16) == 1:
+                ev = parse_executed_v2(rc, p["contract"])
+                profit = ev[3] / 10 ** self.pools.dec[p["token_in"]] if ev else 0.0
+                bid_usd = p["bid"][3] / 1e18 * p["bnb_usd"]
+                return {"status": "SUCCEEDED", "reason": "; ".join(notes), "gas_used": gas_used,
+                        "profit_tokens": profit, "net_usd": profit * p["x_usd"] - gas_usd - bid_usd}
+            why = arb.revert_reason(fork, p["executor"], p["contract"], p["calldata"]) \
+                if gas_used < GAS_LIMIT else "out of gas"
+            return {"status": "REVERTED", "reason": "; ".join([why] + notes), "gas_used": gas_used,
+                    "net_usd": -gas_usd}
+
+    def prepare_contract(self, fork, p, notes):
+        """Real deployed contract: nothing to do. Not deployed: install the contract at ARB_CONTRACT WITHOUT a
+        transaction (no block is mined, the executor's nonce is not used), then queue the owner's set-up calls -
+        the same calldata live/deploy.py prints - in the pending block, ahead of the trigger and our transaction.
+        Returns [(description, tx hash)] to verify after the block is mined."""
+        contract, executor = p["contract"], p["executor"]
+        if fork.rpc("eth_getCode", [contract, "latest"]) not in ("0x", "0x0", ""):
+            return []                                                 # the real deployed contract
+        owner = CFG.get("owner") or PLACEHOLDER_OWNER
+        if not any(create_address(executor, n).lower() == contract.lower() for n in range(64)):
+            raise RuntimeError(f"ARB_CONTRACT {contract} is not deployed and is not a CREATE address of the executor")
+        notes.append("contract not deployed on mainnet: installed on the fork at the predicted address")
+        if owner == PLACEHOLDER_OWNER:
+            notes.append("ARB_OWNER not set: placeholder owner used on the fork")
+        # the constructor's result (runtime code with the owner baked in) without deploying it
+        runtime = fork.rpc("eth_call", [{"from": executor, "data": deploy.deploy_data(owner, executor)}, "latest"])
+        fork.rpc("anvil_setCode", [contract, runtime])
+        fork.rpc("anvil_setStorageAt", [contract, "0x0", "0x" + executor[2:].lower().rjust(64, "0")])  # executor
+        got = "0x" + fork.rpc("eth_call", [{"to": contract, "data": "0x" + keccak(b"executor()")[:4].hex()},
+                                           "latest"])[-40:]
+        if got.lower() != executor.lower():
+            raise RuntimeError("could not install the executor role on the fork contract")
+        fork.rpc("anvil_impersonateAccount", [owner])
+        fork.set_native(owner, 10 ** 18)
+        bid_target = p["bid"][0] if int(p["bid"][3]) else deploy.DOC_PROXY_BID
+        pools = [to_checksum_address(x["pair"]) for x in self.pools.pools]
+        setup = [(desc, fork.send_tx({"from": owner, "to": to, "data": data, "gas": hex(3_000_000)}))
+                 for desc, to, data in deploy.owner_calls(contract, pools, to_checksum_address(bid_target),
+                                                         int(CFG["max_bid_bnb"] * 1e18))]
+        fork.set_native(contract, int(CFG["max_bid_bnb"] * 10 * 1e18))
+        notes.append(f"contract BNB float {CFG['max_bid_bnb'] * 10:g} BNB supplied on the fork")
+        return setup
+
+    def prepare_balances(self, fork, p, notes):
+        executor, need = p["executor"], GAS_LIMIT * p["gas_price_wei"]
+        fork.rpc("anvil_setNonce", [executor, hex(p["nonce"])])       # the nonce LIVE used (mainnet value)
+        real = int(self.rpc.call("eth_getBalance", [executor, "latest"]), 16)
+        if real < need:
+            notes.append(f"FINDING: executor has {real / 1e18:.6f} BNB on mainnet, needs {need / 1e18:.6f} for gas "
+                         f"- LIVE would fail; BNB supplied on the fork")
+            fork.set_native(executor, need * 10)
+        if int(p["bid"][3]):
+            bal = int(fork.rpc("eth_getBalance", [p["contract"], "latest"]), 16)
+            if bal < int(p["bid"][3]):
+                notes.append("FINDING: contract BNB float is below the bid - LIVE would revert")

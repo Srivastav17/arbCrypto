@@ -67,6 +67,10 @@ def cmd_plan(a):
     bal = int(r.call("eth_getBalance", [ex.address, "latest"]), 16)
     print(f"owner (cold, can withdraw):  {a.owner}")
     print(f"executor (hot, trades only): {ex.address}   balance {bal / 1e18:.5f} BNB")
+    from live.simulate import create_address
+    nonce = int(r.call("eth_getTransactionCount", [ex.address, "latest"]), 16)
+    print(f"contract will be deployed at {create_address(ex.address, nonce)} (executor nonce {nonce}) - set "
+          f"ARB_CONTRACT to this for PAPER trading; it changes if the executor sends any other transaction first")
     print(f"bytecode {len(ART['bytecode']) // 2 - 1:,} bytes; deploy gas ~{gas:,} "
           f"= {gas * CFG['gas_price_gwei'] / 1e9:.5f} BNB at {CFG['gas_price_gwei']} gwei")
     pools = pool_addresses()
@@ -88,7 +92,9 @@ def cmd_deploy(a):
     if input("type DEPLOY to send this transaction to BSC mainnet: ").strip() != "DEPLOY":
         sys.exit("cancelled")
     signed = ex.sign_transaction(tx)
-    h = r.call("eth_sendRawTransaction", ["0x" + signed.raw_transaction.hex().removeprefix("0x")])
+    from live import broadcast
+    with broadcast.permit("contract deployment", operator_confirmed=True):   # a human typed DEPLOY above
+        h = r.call("eth_sendRawTransaction", ["0x" + signed.raw_transaction.hex().removeprefix("0x")])
     print("sent:", h, "- waiting for the receipt...")
     import time
     for _ in range(120):

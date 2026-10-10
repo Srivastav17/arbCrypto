@@ -203,6 +203,11 @@ class RpcError(Exception):
     pass
 
 
+def _check_send(method):
+    from live.broadcast import check   # imported lazily: live.broadcast must stay importable without common
+    check(method)
+
+
 class Rpc:
     """JSON-RPC client. `url` may be a comma-separated list; requests rotate across them."""
     BATCH_LIMIT = 20  # public BSC nodes reject bigger batches
@@ -219,6 +224,7 @@ class Rpc:
         return self.urls[self._n % len(self.urls)]
 
     def call(self, method, params, retries=4, url=None):
+        _check_send(method)                      # broadcast gate: refuses send methods without a LIVE permit
         for attempt in range(retries):
             self._id += 1
             try:
@@ -247,6 +253,8 @@ class Rpc:
         return results
 
     def _batch(self, calls, url, retries=3):
+        for method, _ in calls:
+            _check_send(method)
         err = None
         for attempt in range(retries):
             payload = []

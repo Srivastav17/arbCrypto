@@ -145,7 +145,9 @@ class Backrunner:
                    "target_block": nxt, "max_block": int(b.get("maxBlockNumber") or nxt),
                    "trigger": {"hash": b.get("hash"), "endpoint": self.endpoint,
                                "proxy_bid": b.get("proxyBidContract"), "refund_address": b.get("refundAddress"),
-                               "refund_cfg": int(b.get("refundCfg") or 0)}}
+                               "refund_cfg": int(b.get("refundCfg") or 0),
+                               "txs": [{k: tx.get(k) for k in ("hash", "from", "to", "value", "calldata")}
+                                       for tx in b.get("txs", [])]}}
             out.append(opp)
             self.stats["opps"] += 1
             self.submit(opp)

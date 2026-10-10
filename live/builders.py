@@ -12,6 +12,8 @@ with tiny limits and the result of the first bundles must be checked by hand.
 """
 import requests
 
+from live import broadcast
+
 
 class BuilderError(RuntimeError):
     pass
@@ -20,9 +22,16 @@ class BuilderError(RuntimeError):
 class Builder:
     name = "base"
 
-    def send_backrun(self, target_hash, raw_tx, max_block):
-        """Submit; return the builder's id for the bundle. Must raise on any error (never fail silently)."""
+    def request(self, target_hash, raw_tx, max_block):
+        """The exact HTTP request LIVE would send: {"url", "headers", "json"}. Built in PAPER and LIVE alike."""
         raise NotImplementedError
+
+    def post(self, req):
+        """Send a request built by request(). Goes through the broadcast gate. Must raise on any error."""
+        raise NotImplementedError
+
+    def send_backrun(self, target_hash, raw_tx, max_block):
+        return self.post(self.request(target_hash, raw_tx, max_block))
 
 
 class BlockRazor(Builder):
@@ -40,10 +49,14 @@ class BlockRazor(Builder):
                 "params": [{"hash": target_hash, "txs": [raw_tx], "revertingTxHashes": [],
                             "maxBlockNumber": int(max_block)}]}
 
-    def send_backrun(self, target_hash, raw_tx, max_block):
+    def request(self, target_hash, raw_tx, max_block):
         if not target_hash:
             raise BuilderError("no target bundle hash")
-        r = self.s.post(self.url, json=self.payload(target_hash, raw_tx, max_block), headers=self.headers, timeout=3)
+        return {"url": self.url, "headers": dict(self.headers), "json": self.payload(target_hash, raw_tx, max_block)}
+
+    def post(self, req):
+        broadcast.check(req["json"]["method"])        # refuses unless a LIVE broadcast permit is active
+        r = self.s.post(req["url"], json=req["json"], headers=req["headers"], timeout=3)
         j = r.json()
         err = j.get("error") or j.get("jsonerror")
         if err or "result" not in j:

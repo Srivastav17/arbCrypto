@@ -1,14 +1,18 @@
-"""Live / shadow executor: Strategy 6 opportunity -> risk gate -> signed execute() -> bundle (LIVE only).
+"""Strategy 6 production execution path. PAPER and LIVE run the SAME code; only dispatch() differs.
 
-PAPER : not started.
-SHADOW: every opportunity is run through the full risk gate; if the contract and executor key are configured a real
-        ArbExecutorV2.execute() transaction is built and SIGNED, but never sent. Everything is recorded in live_trades.
-LIVE  : the same, and a trade that passes every check is sent as a backrun bundle to the builder endpoint the
-        pending trade came from (BlockRazor: the same regional domain as the stream).
+    plan(opp)      mode-independent: risk checks, contract call, real account nonce, signed transaction, and the exact
+                   builder HTTP request LIVE would send. The full plan is stored as a LIVE-equivalent execution record.
+    dispatch(plan) the ONLY mode-dependent step:
+                     PAPER -> records "not sent"; nothing leaves the machine (live/broadcast.py refuses any send)
+                     LIVE  -> posts the planned request through the broadcast gate (TRADING_ENABLED, kill switch)
+    simulate       (live/simulate.py) executes the SAME signed transaction bytes on a local fork, in PAPER and LIVE,
+                   to show whether it would succeed and what it would earn. Audit only - never part of the decision.
 
 The trade can never lose more than gas + bid: minProfit passed to the contract = gas + builder bid + the minimum net
 profit (in the start token), so the contract reverts - and the builder drops the bundle - if the real profit is less.
 """
+import hashlib
+import json
 import queue
 import time
 
@@ -17,7 +21,7 @@ from eth_utils import to_checksum_address
 
 from common import Rpc, db, get_logger, heartbeat, mark_started, selector, topic
 from config import BSC_RPC_CALLS, DEX, TRADING as CFG
-from live import builders, risk
+from live import broadcast, builders, risk
 from paper import arb
 
 log = get_logger("live_exec")
@@ -32,12 +36,16 @@ CREATE TABLE IF NOT EXISTS live_trades (
 );
 CREATE INDEX IF NOT EXISTS ix_live_ts ON live_trades (ts);
 """
+NEW_COLUMNS = (("opp_id", "TEXT"), ("source", "TEXT"), ("dispatch", "TEXT"), ("plan_json", "TEXT"),
+               ("sim_status", "TEXT"), ("sim_reason", "TEXT"), ("sim_gas_used", "INTEGER"),
+               ("sim_profit_tokens", "REAL"), ("sim_net_usd", "REAL"), ("sim_latency_s", "REAL"))
 
 BID = "(address,address,uint256,uint256)"     # target (proxyBid contract), refundAddress, refundCfg, value (wei)
 NO_BID = ("0x" + "0" * 40, "0x" + "0" * 40, 0, 0)
 EXECUTE_V2 = selector(f"execute(address,uint256,{arb.LEG},{arb.LEG},uint256,uint256,{BID})")
 EXECUTED_V2 = topic("Executed(address,uint256,address,uint256,uint256)")
 FLASH_V2_DEXES = {"pancake_v2"}   # v2 pairs whose flash callback (pancakeCall) the contract implements
+GAS_LIMIT = DEX["gas_units"] * 2
 
 
 def execute_v2_data(token_in, amount_in, leg_a, leg_b, min_profit, max_block, bid=NO_BID):
@@ -54,13 +62,29 @@ def parse_executed_v2(receipt, contract):
     return None
 
 
+def opp_id(opp):
+    key = f"{opp.get('block')}|{opp.get('tx_index')}|{opp.get('tx_hash')}|{opp['gap']['route']}"
+    return hashlib.sha256(key.encode()).hexdigest()[:16]
+
+
+def redact(req):
+    """The builder request with credentials removed (for the stored record)."""
+    if not req:
+        return req
+    out = dict(req, headers={k: ("<redacted>" if k.lower() == "authorization" else v)
+                             for k, v in req["headers"].items()})
+    return out
+
+
 class LiveExecutor:
     def __init__(self):
         self.q = queue.Queue(maxsize=200)
         self.pools = None
         self.wallet = None
+        self.rpc = None
         self.builders = builders.configured(CFG["builders"], CFG["builder_token"])
         self.nonce, self.nonce_block = None, -1
+        self.sim = None                    # live.simulate.Simulator, set in main() when anvil is available
         self.stats = {"seen": 0, "would_trade": 0, "sent": 0}
 
     def submit(self, opp):   # called from the detector thread: instant, never raises
@@ -79,10 +103,19 @@ class LiveExecutor:
             miss.append("builder adapter")
         return miss
 
+    @staticmethod
+    def migrate(conn):
+        conn.executescript(SCHEMA)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(live_trades)")}
+        for col, typ in NEW_COLUMNS:
+            if col not in cols:
+                conn.execute(f"ALTER TABLE live_trades ADD COLUMN {col} {typ}")
+        conn.commit()
+
     def main(self):
         from s4_dex import shared_pools
         conn = db()
-        conn.executescript(SCHEMA)
+        self.migrate(conn)
         mark_started(conn, "live_exec")
         self.rpc = Rpc(BSC_RPC_CALLS)
         self.pools = shared_pools(self.rpc)
@@ -92,6 +125,12 @@ class LiveExecutor:
                 self.wallet = load_executor(CFG["keystore"], CFG["keystore_password_file"])
             except Exception as e:
                 log.warning("executor key not loaded: %s", type(e).__name__)   # never log key material
+        try:
+            from live.simulate import Simulator
+            self.sim = Simulator(self.pools)
+            self.sim.start()
+        except Exception as e:
+            log.warning("execution simulation off: %s", e)
         log.info("live executor started in %s mode (enabled=%s); missing: %s", CFG["mode"], CFG["enabled"],
                  ", ".join(self.setup_missing()) or "nothing")
         while True:
@@ -108,20 +147,17 @@ class LiveExecutor:
             heartbeat(conn, "live_exec", f"{CFG['mode']}: {self.stats['seen']} seen, "
                                          f"{self.stats['would_trade']} would trade, {self.stats['sent']} sent")
 
-    # ------------------------------------------------------------------------------------------
-    def handle(self, conn, opp):
+    # ------------------------------------------------------------------------------------------ the production path
+    def plan(self, conn, opp, now):
+        """Everything LIVE does before the final send. Must not depend on TRADING_MODE / TRADING_ENABLED."""
         g, e = opp["gap"], opp["gap"]["exec"]
         pa, pb = self.pools.pools[e["ia"]], self.pools.pools[e["ib"]]
-        self.stats["seen"] += 1
         extra = []
         if pa["kind"] == "v2" and pa["dex"] not in FLASH_V2_DEXES:
             extra.append(f"leg A on {pa['dex']} cannot be flash-swapped by the contract")
-        d = risk.decide(opp, CFG, time.time(), self.daily_loss(conn), self.failures_in_row(conn),
-                        self.setup_missing(), extra)
-        self.stats["would_trade"] += d.would_trade
-
-        dec = self.pools.dec
-        x = e["x"]
+        setup = self.setup_missing()
+        d = risk.decide(opp, CFG, now, self.daily_loss(conn), self.failures_in_row(conn), setup, extra)
+        dec, x, y = self.pools.dec, e["x"], e["y"]
         min_profit_usd = d.numbers["gas_usd"] + d.numbers["bid_usd"] + CFG["min_net_profit_usd"]
         min_profit = int(min_profit_usd / e["x_usd"] * 10 ** dec[x])
         target = opp.get("target_block", opp["block"] + 1)
@@ -131,31 +167,93 @@ class LiveExecutor:
         if trig.get("proxy_bid") and e["bnb_usd"]:
             bid_wei = int(min(d.numbers["bid_usd"] / e["bnb_usd"], CFG["max_bid_bnb"]) * 1e18)
             bid = (trig["proxy_bid"], trig["refund_address"], int(trig["refund_cfg"]), bid_wei)
-        signed_hash, bundle_ids, status = None, "", "blocked" if not d.would_trade else "would trade"
-
+        p = {"strategy": "S6", "opp_id": opp_id(opp), "source": "pending" if trig.get("hash") else "post-block",
+             "detected_at": opp["detected_at"], "planned_at": now, "block": opp["block"],
+             "tx_index": opp["tx_index"], "trigger_hash": opp["tx_hash"], "target_block": target,
+             "max_block": max_block, "route": g["route"], "pair": f"{y}/{x}", "token_in": x, "token_mid": y,
+             "direction": f"buy {y} with {x} on {pa['dex']}, sell {y} for {x} on {pb['dex']}",
+             "buy_dex": pa["dex"], "buy_pool": pa["pair"], "sell_dex": pb["dex"], "sell_pool": pb["pair"],
+             "amount_in": e["amount_in"], "amount_in_raw": int(e["amount_in"] * 10 ** dec[x]),
+             "expected_mid_out": e["mid_out"], "expected_amount_out": e["amount_out"],
+             "x_usd": e["x_usd"], "bnb_usd": e["bnb_usd"], "trade_usd": g["input_usd"],
+             "dex_fees_usd": e.get("fees_usd"), "gas_usd": d.numbers["gas_usd"], "gross_usd": g["gross_usd"],
+             "bid_usd": d.numbers["bid_usd"], "net_after_bid_usd": d.numbers["net_after_bid_usd"],
+             "min_profit_raw": min_profit, "bid": list(bid), "input_state": {"a": e.get("state_a"),
+                                                                             "b": e.get("state_b")},
+             "would_trade": d.would_trade, "trade_reasons": d.trade_reasons, "setup_missing": setup,
+             "contract": CFG["contract"] or None, "executor": self.wallet.address if self.wallet else None,
+             "nonce": None, "gas_price_wei": int(CFG["gas_price_gwei"] * 1e9), "gas_limit": GAS_LIMIT,
+             "calldata": None, "raw_tx": None, "tx_hash": None, "builder": None, "request": None}
         if self.wallet is not None and CFG["contract"]:
-            data = execute_v2_data(DEX["tokens"][x], int(e["amount_in"] * 10 ** dec[x]), arb.leg(pa), arb.leg(pb),
-                                   min_profit, max_block, bid)
+            p["calldata"] = execute_v2_data(DEX["tokens"][x], p["amount_in_raw"], arb.leg(pa), arb.leg(pb),
+                                            min_profit, max_block, bid)
+            p["nonce"] = self.current_nonce(target)
             signed = self.wallet.sign_transaction({
-                "nonce": self.current_nonce(target) if d.send else 0, "gasPrice": int(CFG["gas_price_gwei"] * 1e9),
-                "gas": DEX["gas_units"] * 2, "to": to_checksum_address(CFG["contract"]), "value": 0, "data": data,
+                "nonce": p["nonce"], "gasPrice": p["gas_price_wei"], "gas": GAS_LIMIT,
+                "to": to_checksum_address(CFG["contract"]), "value": 0, "data": p["calldata"],
                 "chainId": CFG["chain_id"]})
-            signed_hash = signed.hash.hex()
-            if d.send:   # LIVE, enabled, no kill switch, everything configured, trade within every limit
-                bundle_ids, status = self.send(opp, signed, max_block, d)
+            p["raw_tx"] = "0x" + signed.raw_transaction.hex().removeprefix("0x")
+            p["tx_hash"] = "0x" + signed.hash.hex().removeprefix("0x")
+            b = self.pick_builder(trig)
+            if b is not None and trig.get("hash"):
+                p["builder"], p["_request"] = b.name, b.request(trig["hash"], p["raw_tx"], max_block)
+                p["request"] = redact(p["_request"])
+        return p
 
-        cols = dict(ts=time.time(), mode=CFG["mode"], block=opp["block"], tx_index=opp["tx_index"],
-                    trigger_hash=opp["tx_hash"], route=g["route"], token_in=x, amount_in=e["amount_in"],
-                    trade_usd=g["input_usd"], gross_usd=g["gross_usd"], gas_usd=d.numbers["gas_usd"],
-                    bid_usd=d.numbers["bid_usd"], net_after_bid_usd=d.numbers["net_after_bid_usd"], bnb_usd=e["bnb_usd"],
-                    min_profit_tokens=min_profit / 10 ** dec[x], max_block=max_block, age_s=d.numbers["age_s"],
-                    would_trade=int(d.would_trade), sent=int(status == "sent"), status=status,
-                    reasons=d.summary(), signed_tx_hash=signed_hash, bundle_ids=bundle_ids)
-        conn.execute(f"INSERT INTO live_trades ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
-                     list(cols.values()))
+    def pick_builder(self, trig):
+        """The builder at the endpoint the pending trade came from (BlockRazor requires the same domain)."""
+        same = [b for b in self.builders if b.url == (trig.get("endpoint") or "").rstrip("/")]
+        return (same or self.builders or [None])[0]
+
+    def dispatch(self, p):
+        """The ONLY step that differs between PAPER and LIVE. Returns (dispatch text, status, bundle id)."""
+        if not p["would_trade"]:
+            return "not sent: trade rejected", "blocked", ""
+        if p["setup_missing"] or p.get("_request") is None:
+            return "not sent: setup incomplete", "would trade", ""
+        ok, why = broadcast.live_allowed()
+        if not ok:
+            return f"PAPER: would send, not sent ({why})", "would trade", ""
+        b = next(b for b in self.builders if b.name == p["builder"])
+        try:
+            with broadcast.permit("S6 backrun"):
+                bundle_id = b.post(p["_request"])
+            self.stats["sent"] += 1
+            return "LIVE: sent", "sent", f"{b.name}:{bundle_id}"
+        except broadcast.BroadcastRefused as e:
+            return f"not sent: {e}", "would trade", ""
+        except Exception as e:
+            log.warning("builder %s rejected the bundle: %s", b.name, e)
+            return f"LIVE: send failed ({str(e)[:80]})", "send failed", ""
+
+    def handle(self, conn, opp):
+        self.stats["seen"] += 1
+        p = self.plan(conn, opp, time.time())
+        self.stats["would_trade"] += p["would_trade"]
+        how, status, bundle_id = self.dispatch(p)
+        row_id = self.record(conn, p, how, status, bundle_id)
+        if self.sim is not None and p["raw_tx"]:
+            self.sim.submit(row_id, p, opp)
+        log.info("%s %s %s net after bid $%.4f: %s | %s", CFG["mode"], status.upper(), p["route"],
+                 p["net_after_bid_usd"], "; ".join(p["trade_reasons"] + p["setup_missing"]) or "all checks passed",
+                 how)
+
+    def record(self, conn, p, how, status, bundle_id):
+        stored = {k: v for k, v in p.items() if not k.startswith("_")}
+        reasons = "; ".join(p["trade_reasons"] + [f"missing {m}" for m in p["setup_missing"]] + [how])
+        cols = dict(ts=time.time(), mode=CFG["mode"], block=p["block"], tx_index=p["tx_index"],
+                    trigger_hash=p["trigger_hash"], route=p["route"], token_in=p["token_in"], amount_in=p["amount_in"],
+                    trade_usd=p["trade_usd"], gross_usd=p["gross_usd"], gas_usd=p["gas_usd"], bid_usd=p["bid_usd"],
+                    net_after_bid_usd=p["net_after_bid_usd"], bnb_usd=p["bnb_usd"],
+                    min_profit_tokens=p["min_profit_raw"] / 10 ** self.pools.dec[p["token_in"]],
+                    max_block=p["max_block"], age_s=p["planned_at"] - p["detected_at"],
+                    would_trade=int(p["would_trade"]), sent=int(status == "sent"), status=status, reasons=reasons,
+                    signed_tx_hash=p["tx_hash"], bundle_ids=bundle_id, opp_id=p["opp_id"], source=p["source"],
+                    dispatch=how, plan_json=json.dumps(stored, default=str))
+        cur = conn.execute(f"INSERT INTO live_trades ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                           list(cols.values()))
         conn.commit()
-        log.info("%s %s %s net after bid $%.4f: %s", CFG["mode"], status.upper(), g["route"],
-                 d.numbers["net_after_bid_usd"], d.summary())
+        return cur.lastrowid
 
     def current_nonce(self, block):
         """Every bundle competing for the same block uses the account's CURRENT nonce (at most one of them lands).
@@ -164,24 +262,6 @@ class LiveExecutor:
             self.nonce = int(self.rpc.call("eth_getTransactionCount", [self.wallet.address, "latest"]), 16)
             self.nonce_block = block
         return self.nonce
-
-    def send(self, opp, signed, max_block, d):
-        """LIVE only. Re-checks the switches right before sending (they can change while the queue waits)."""
-        if CFG["mode"] != "LIVE" or not CFG["enabled"] or risk.kill_active(CFG):
-            return "", "blocked"
-        trig = opp["trigger"]
-        raw = "0x" + signed.raw_transaction.hex().removeprefix("0x")
-        targets = [b for b in self.builders if b.url == (trig.get("endpoint") or "").rstrip("/")] or self.builders
-        ids = []
-        for b in targets:
-            try:
-                ids.append(f"{b.name}:{b.send_backrun(trig['hash'], raw, max_block)}")
-            except Exception as e:
-                log.warning("builder %s rejected the bundle: %s", b.name, e)
-        if ids:
-            self.stats["sent"] += 1
-            return ",".join(ids), "sent"
-        return "", "send failed"
 
     def reconcile(self, conn):
         """After a sent bundle's deadline: did our transaction land, and what did it really make?

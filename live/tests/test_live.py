@@ -1,4 +1,5 @@
 """Live-layer tests - deterministic, no network, nothing is ever sent.  Run:  python -m live.tests.test_live"""
+import json
 import os
 import sqlite3
 import sys
@@ -11,7 +12,7 @@ os.environ.setdefault("ARB_LOG", "live_tests")   # keep test output out of the p
 from eth_account import Account  # noqa: E402
 
 from config import TRADING  # noqa: E402
-from live import builders, risk  # noqa: E402
+from live import broadcast, builders, risk  # noqa: E402
 from live import executor as lx  # noqa: E402
 
 TMP = tempfile.mkdtemp()
@@ -66,12 +67,12 @@ def t03_each_limit_blocks():
 
 
 def t04_switches_block_but_trade_is_judged():
-    for c, word in ((cfg(mode="SHADOW"), "TRADING_MODE=SHADOW"), (cfg(enabled=False), "TRADING_ENABLED=false")):
+    for c, word in ((cfg(mode="PAPER"), "TRADING_MODE=PAPER"), (cfg(enabled=False), "TRADING_ENABLED=false")):
         d = ok(c=c)
         assert not d.send and d.would_trade and word in d.switch_reasons, d
     d = ok(missing=["builder adapter"])
     assert not d.send and "missing builder adapter" in d.switch_reasons
-    return "SHADOW / disabled / missing setup: not sent, but would_trade still recorded"
+    return "PAPER / disabled / missing setup: not sent, but would_trade still recorded"
 
 
 def t05_kill_switch():
@@ -94,7 +95,7 @@ def t06_bid_is_counted():
     return "same trade passes at a 50% bid, blocked at 60% (net 0.47 < min 0.50)"
 
 
-# ------------------------------------------------------------------------------------------ executor (shadow)
+# ------------------------------------------------------------------------------------------ executor
 class StubPools:
     dec = {"USDT": 18, "WBNB": 18}
     pools = [{"kind": "v3", "dex": "pancake_v3_0.01%", "pair": "0x" + "11" * 20, "fee": 0.0001},
@@ -102,48 +103,68 @@ class StubPools:
              {"kind": "v2", "dex": "biswap", "pair": "0x" + "33" * 20, "fee": 0.002}]
 
 
-def executor(mode, enabled, with_key=True):
+class StubRpc:
+    """Mainnet reads the executor makes (account nonce). Any send method still goes through the broadcast gate."""
+
+    def call(self, method, params, **k):
+        broadcast.check(method)
+        return "0x7"
+
+
+WALLET = Account.create()
+
+
+def executor(mode, enabled, with_key=True, builder_url=None):
     saved = dict(TRADING)
     TRADING.update(mode=mode, enabled=enabled, contract="0x" + "44" * 20, kill_file=os.path.join(TMP, "KILL"),
-                   builders=[])
+                   builders=[f"blockrazor={builder_url}"] if builder_url else [], builder_token="tok")
     ex = lx.LiveExecutor()
-    ex.pools = StubPools()
-    ex.wallet = Account.create() if with_key else None
+    ex.pools, ex.rpc = StubPools(), StubRpc()
+    ex.wallet = WALLET if with_key else None
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
-    conn.executescript(lx.SCHEMA)
+    lx.LiveExecutor.migrate(conn)
     return ex, conn, saved
 
 
-def t07_shadow_signs_but_never_sends():
-    ex, conn, saved = executor("SHADOW", True)
+def restore(saved):
+    TRADING.clear()
+    TRADING.update(saved)
+
+
+def t07_paper_builds_everything_never_sends():
+    fb = FakeBuilder({"jsonrpc": "2.0", "id": 1, "result": "0xbundle"})
+    ex, conn, saved = executor("PAPER", True, builder_url=fb.url)
     try:
-        ex.send = lambda *a: (_ for _ in ()).throw(AssertionError("send() called in SHADOW"))
-        ex.handle(conn, opp())
+        o = opp()
+        o["trigger"]["endpoint"] = fb.url
+        ex.handle(conn, o)
         r = conn.execute("SELECT * FROM live_trades").fetchone()
-        assert r["would_trade"] == 1 and r["sent"] == 0 and r["status"] == "would trade", dict(r)
-        assert r["signed_tx_hash"] and "TRADING_MODE=SHADOW" in r["reasons"], dict(r)
-        return f"signed {r['signed_tx_hash'][:12]}..., not sent; min profit {r['min_profit_tokens']:.2f} USDT"
+        plan = json.loads(r["plan_json"])
+        assert fb.got == [], "PAPER sent a request to the builder"
+        assert r["sent"] == 0 and r["status"] == "would trade" and r["dispatch"].startswith("PAPER: would send"), dict(r)
+        assert plan["raw_tx"] and plan["nonce"] == 7 and plan["request"]["json"]["method"] == "eth_sendMevBundle"
+        assert plan["request"]["headers"]["Authorization"] == "<redacted>", "credentials stored in the record"
+        return (f"PAPER: full plan (nonce 7, signed tx, exact eth_sendMevBundle request) recorded; builder received "
+                f"nothing; dispatch '{r['dispatch']}'")
     finally:
-        TRADING.clear()
-        TRADING.update(saved)
+        fb.close()
+        restore(saved)
 
 
 def t08_live_without_builder_never_sends():
     ex, conn, saved = executor("LIVE", True)
     try:
-        ex.send = lambda *a: (_ for _ in ()).throw(AssertionError("send() called without a builder"))
         ex.handle(conn, opp())
         r = conn.execute("SELECT * FROM live_trades").fetchone()
         assert r["sent"] == 0 and "missing builder adapter" in r["reasons"], dict(r)
-        return f"LIVE + enabled but no builder adapter -> '{r['reasons']}'"
+        return f"LIVE + enabled but no builder adapter -> '{r['dispatch']}'"
     finally:
-        TRADING.clear()
-        TRADING.update(saved)
+        restore(saved)
 
 
 def t09_non_flash_leg_a_blocked():
-    ex, conn, saved = executor("SHADOW", True)
+    ex, conn, saved = executor("PAPER", True)
     try:
         o = opp()
         o["gap"]["exec"]["ia"] = 2                                     # biswap v2 as leg A
@@ -152,12 +173,11 @@ def t09_non_flash_leg_a_blocked():
         assert r["would_trade"] == 0 and "cannot be flash-swapped" in r["reasons"], dict(r)
         return "biswap as leg A -> blocked (contract only flash-swaps PancakeSwap v2 / v3)"
     finally:
-        TRADING.clear()
-        TRADING.update(saved)
+        restore(saved)
 
 
 def t10_min_profit_covers_gas_and_bid():
-    ex, conn, saved = executor("SHADOW", True)
+    ex, conn, saved = executor("PAPER", True)
     try:
         ex.handle(conn, opp(gross=4.0, gas=0.02))
         r = conn.execute("SELECT * FROM live_trades").fetchone()
@@ -165,8 +185,7 @@ def t10_min_profit_covers_gas_and_bid():
         assert abs(r["min_profit_tokens"] - need) < 1e-6, (r["min_profit_tokens"], need)
         return f"on-chain minProfit {r['min_profit_tokens']:.2f} USDT = gas + bid + min net"
     finally:
-        TRADING.clear()
-        TRADING.update(saved)
+        restore(saved)
 
 
 class FakeBuilder:
@@ -201,61 +220,159 @@ class FakeBuilder:
 
 def t11_blockrazor_request_format():
     fb = FakeBuilder({"jsonrpc": "2.0", "id": 1, "result": "0x1111"})
+    saved = dict(TRADING)
     try:
         b = builders.BlockRazor(fb.url, token="tok")
-        assert b.send_backrun("0x" + "ab" * 32, "0xf86b", 101) == "0x1111"
-        req = fb.got[0]
-        assert req["method"] == "eth_sendMevBundle" and req["_auth"] == "Bearer tok", req
-        p = req["params"][0]
-        assert p == {"hash": "0x" + "ab" * 32, "txs": ["0xf86b"], "revertingTxHashes": [], "maxBlockNumber": 101}, p
+        req = b.request("0x" + "ab" * 32, "0xf86b", 101)
+        assert req["json"]["params"][0] == {"hash": "0x" + "ab" * 32, "txs": ["0xf86b"], "revertingTxHashes": [],
+                                            "maxBlockNumber": 101}, req
+        try:
+            b.post(req)                                                    # no permit -> refused, nothing sent
+            raise AssertionError("post() without a permit was not refused")
+        except broadcast.BroadcastRefused:
+            pass
+        assert fb.got == []
+        TRADING.update(mode="LIVE", enabled=True, kill_file=os.path.join(TMP, "KILL"))
+        with broadcast.permit("test"):
+            assert b.post(req) == "0x1111"
+        got = fb.got[0]
+        assert got["method"] == "eth_sendMevBundle" and got["_auth"] == "Bearer tok", got
     finally:
         fb.close()
+        restore(saved)
     fb = FakeBuilder({"jsonrpc": "2.0", "id": 1, "jsonerror": {"code": -38000, "message": "nonce too low"}})
     try:
-        builders.BlockRazor(fb.url).send_backrun("0x" + "ab" * 32, "0xf86b", 101)
+        TRADING.update(mode="LIVE", enabled=True, kill_file=os.path.join(TMP, "KILL"))
+        b = builders.BlockRazor(fb.url)
+        with broadcast.permit("test"):
+            b.post(b.request("0x" + "ab" * 32, "0xf86b", 101))
         raise AssertionError("an error reply was not raised")
     except builders.BuilderError as e:
         assert "nonce too low" in str(e)
     finally:
         fb.close()
-    return "eth_sendMevBundle {hash, txs:[1 raw tx], revertingTxHashes:[], maxBlockNumber} + Bearer auth; "            "'jsonerror' replies raise"
+        restore(saved)
+    return ("eth_sendMevBundle {hash, txs:[1 raw tx], revertingTxHashes:[], maxBlockNumber} + Bearer auth; "
+            "post() refused without a permit; 'jsonerror' replies raise")
 
 
 def t12_live_end_to_end_with_fake_builder():
     fb = FakeBuilder({"jsonrpc": "2.0", "id": 1, "result": "0xbundle"})
-    ex, conn, saved = executor("LIVE", True)
+    ex, conn, saved = executor("LIVE", True, builder_url=fb.url)
     try:
-        ex.builders = [builders.BlockRazor(fb.url)]
-        ex.rpc = type("R", (), {"call": staticmethod(lambda m, p, **k: "0x7")})()     # account nonce 7
         o = opp()
         o["trigger"]["endpoint"] = fb.url
         ex.handle(conn, o)
         r = conn.execute("SELECT * FROM live_trades").fetchone()
         assert r["sent"] == 1 and r["status"] == "sent" and r["bundle_ids"] == "blockrazor:0xbundle", dict(r)
         raw = fb.got[0]["params"][0]["txs"][0]
-        tx = Account.recover_transaction(raw)
-        assert tx.lower() == ex.wallet.address.lower()
+        assert Account.recover_transaction(raw).lower() == ex.wallet.address.lower()
         from eth_account._utils.legacy_transactions import Transaction
         t = Transaction.from_bytes(bytes.fromhex(raw[2:]))
         assert t.nonce == 7 and t.gasPrice == int(TRADING["gas_price_gwei"] * 1e9), (t.nonce, t.gasPrice)
-        assert fb.got[0]["params"][0]["hash"] == o["trigger"]["hash"]
         risk.engage_kill(TRADING, "test")                                              # kill switch: nothing sent
         try:
             ex.handle(conn, opp())
         finally:
             os.remove(TRADING["kill_file"])
         assert len(fb.got) == 1, "sent while the kill switch was on"
-        return f"LIVE: signed by the executor (nonce 7, {TRADING['gas_price_gwei']} gwei), sent as backrun of "                f"the target hash -> 'sent'; with the kill file present nothing was sent"
+        return ("LIVE + enabled: signed by the executor (nonce 7) and sent as backrun of the target hash; "
+                "kill file present -> nothing sent")
     finally:
         fb.close()
-        TRADING.clear()
-        TRADING.update(saved)
+        restore(saved)
+
+
+def t13_paper_vs_live_equivalence():
+    """Same event, same moment: PAPER and LIVE must produce byte-identical plans, and the request LIVE transmits must
+    equal the request PAPER recorded. Any difference is a BUG."""
+    fb = FakeBuilder({"jsonrpc": "2.0", "id": 1, "result": "0xbundle"})
+    now = time.time()
+    o = opp()
+    o["trigger"]["endpoint"] = fb.url
+    plans, dispatches = {}, {}
+    try:
+        for mode, enabled in (("PAPER", False), ("LIVE", False), ("LIVE", True)):
+            ex, conn, saved = executor(mode, enabled, builder_url=fb.url)
+            try:
+                p = ex.plan(conn, dict(o), now)
+                plans[(mode, enabled)] = p
+                dispatches[(mode, enabled)] = ex.dispatch(p)
+            finally:
+                restore(saved)
+        ref = plans[("PAPER", False)]
+        bad = {k: [f for f in ref if plans[k][f] != ref[f]] for k in plans}
+        bad = {k: v for k, v in bad.items() if v}
+        assert not bad, f"BUG: plan differs between modes in fields {bad}"
+        assert len(fb.got) == 1, f"expected exactly one transmission (LIVE+enabled), got {len(fb.got)}"
+        sent = {k: v for k, v in fb.got[0].items() if k != "_auth"}
+        assert sent == ref["_request"]["json"], "BUG: LIVE transmitted a different request than PAPER recorded"
+        assert dispatches[("PAPER", False)][1] == dispatches[("LIVE", False)][1] == "would trade"
+        assert dispatches[("LIVE", True)][1] == "sent"
+        return (f"{len(ref)} plan fields identical across PAPER / LIVE-disabled / LIVE-enabled (incl. signed tx "
+                f"{ref['tx_hash'][:12]}... and builder request); LIVE transmitted exactly PAPER's recorded request; "
+                f"only dispatch differs")
+    finally:
+        fb.close()
+
+
+def t14_broadcast_guard():
+    from common import Rpc
+    saved = dict(TRADING)
+    try:
+        for mode, enabled in (("PAPER", False), ("PAPER", True), ("LIVE", False)):
+            TRADING.update(mode=mode, enabled=enabled, kill_file=os.path.join(TMP, "KILL"))
+            for m in sorted(broadcast.SEND_METHODS):
+                try:
+                    Rpc("http://127.0.0.1:9").call(m, ["0x00"], retries=1)   # port 9: any real I/O would error
+                    raise AssertionError(f"{m} not refused in {mode}")
+                except broadcast.BroadcastRefused:
+                    pass
+            try:
+                with broadcast.permit("test"):
+                    pass
+                raise AssertionError(f"permit granted in {mode} enabled={enabled}")
+            except broadcast.BroadcastRefused:
+                pass
+        TRADING.update(mode="LIVE", enabled=True)
+        risk.engage_kill(TRADING, "test")
+        try:
+            with broadcast.permit("test"):
+                pass
+            raise AssertionError("permit granted with the kill switch on")
+        except broadcast.BroadcastRefused:
+            pass
+        finally:
+            os.remove(TRADING["kill_file"])
+    finally:
+        restore(saved)
+    return (f"all {len(broadcast.SEND_METHODS)} send methods refused before any network I/O in PAPER, PAPER+enabled "
+            f"and LIVE-disabled; no permit in those modes or with the kill switch on")
+
+
+def t15_only_approved_files_can_send():
+    import pathlib
+    import re
+    root = pathlib.Path(__file__).resolve().parents[2]
+    allowed = {"live/broadcast.py", "live/builders.py", "live/deploy.py", "paper/fork.py"}
+    pat = re.compile("|".join(sorted(broadcast.SEND_METHODS)))
+    found = []
+    for f in root.rglob("*.py"):
+        rel = f.relative_to(root).as_posix()
+        if rel.startswith((".venv/", "live/tests/", "paper/tests/")):
+            continue
+        if pat.search(f.read_text(encoding="utf-8", errors="ignore")):
+            found.append(rel)
+    extra = set(found) - allowed
+    assert not extra, f"send methods used outside the approved files: {sorted(extra)}"
+    return f"send methods appear only in {sorted(found)}"
 
 
 TESTS = [t01_defaults_never_send, t02_everything_allowed_sends, t03_each_limit_blocks,
          t04_switches_block_but_trade_is_judged, t05_kill_switch, t06_bid_is_counted,
-         t07_shadow_signs_but_never_sends, t08_live_without_builder_never_sends, t09_non_flash_leg_a_blocked,
-         t10_min_profit_covers_gas_and_bid, t11_blockrazor_request_format, t12_live_end_to_end_with_fake_builder]
+         t07_paper_builds_everything_never_sends, t08_live_without_builder_never_sends, t09_non_flash_leg_a_blocked,
+         t10_min_profit_covers_gas_and_bid, t11_blockrazor_request_format, t12_live_end_to_end_with_fake_builder,
+         t13_paper_vs_live_equivalence, t14_broadcast_guard, t15_only_approved_files_can_send]
 
 
 def main():

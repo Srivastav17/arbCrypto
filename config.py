@@ -63,14 +63,16 @@ PAPER = {
     "max_queue": 50,
 }
 
-# ---------- Real-money execution of strategy 6 (live/) - OFF unless every switch below allows it ----------
-# TRADING_MODE: PAPER  = live/ does nothing (the paper executor above still runs)
-#               SHADOW = every opportunity goes through the full risk gate, a real transaction is built and signed,
-#                        and the decision is recorded - NOTHING is sent
-#               LIVE   = a trade that passes every check is sent as a bundle to the configured block builders
-# LIVE also needs TRADING_ENABLED=true, no kill file, a deployed contract, the executor keystore and a builder.
+# ---------- Strategy 6 production execution path (live/) ----------
+# TRADING_MODE: PAPER = real market + the full production path (plan, risk checks, real nonce, signed transaction,
+#                       exact builder request, local-fork execution check) - stops before the final send.
+#                       live/broadcast.py makes any mainnet/builder send impossible in this mode.
+#               LIVE  = the same path, and the planned request is sent. ALSO needs TRADING_ENABLED=true and no kill
+#                       file; without them LIVE behaves exactly like PAPER.
+# Default: PAPER. "SHADOW" (older name) is treated as PAPER.
 TRADING = {
-    "mode": os.environ.get("TRADING_MODE", "PAPER").upper(),
+    "mode": {"SHADOW": "PAPER"}.get(os.environ.get("TRADING_MODE", "PAPER").upper(),
+                                     os.environ.get("TRADING_MODE", "PAPER").upper()),
     "enabled": os.environ.get("TRADING_ENABLED", "false").lower() == "true",
     "max_trade_usd": float(os.environ.get("MAX_TRADE_USD", 500)),
     "min_net_profit_usd": float(os.environ.get("MIN_NET_PROFIT_USD", 0.50)),   # after gas AND the builder bid
@@ -82,6 +84,7 @@ TRADING = {
     "deadline_blocks": 1,              # contract reverts if the trade lands later than this many blocks ahead
     "kill_file": os.environ.get("KILL_FILE", os.path.join(os.path.dirname(__file__), "data", "KILL")),
     "contract": os.environ.get("ARB_CONTRACT", ""),                 # deployed ArbExecutorV2 address
+    "owner": os.environ.get("ARB_OWNER", ""),                       # cold owner ADDRESS only (never its key)
     "keystore": os.environ.get("EXECUTOR_KEYSTORE", ""),            # encrypted JSON keystore of the hot key
     "keystore_password_file": os.environ.get("EXECUTOR_PASSWORD_FILE", ""),
     "builders": [u for u in os.environ.get("BUILDER_URLS", "").split(",") if u],   # "blockrazor=https://jp-bscscutum.blockrazor.xyz"
