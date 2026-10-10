@@ -205,8 +205,8 @@ def free_pipeline(c):
     if not span[0]:
         return out
     out["since"], out["hours"] = span[0], (span[1] - span[0]) / 3600
-    for name, msgs, firsts, only, conn_s, disc in c.execute(
-            "SELECT feed, SUM(msgs), SUM(firsts), SUM(only_here), SUM(connected_s), SUM(disconnects) "
+    for name, msgs, firsts, only, conn_s, disc, win_s in c.execute(
+            "SELECT feed, SUM(msgs), SUM(firsts), SUM(only_here), SUM(connected_s), SUM(disconnects), SUM(window_s) "
             "FROM mempool_feed_window GROUP BY feed ORDER BY SUM(firsts) DESC"):
         lat = c.execute("SELECT lat_p50_ms, lat_p90_ms, lat_n FROM mempool_feed_window WHERE feed=? AND lat_n>0",
                         (name,)).fetchall()
@@ -214,7 +214,7 @@ def free_pipeline(c):
         out["feeds"].append({"name": name, "msgs": msgs, "firsts": firsts, "only": only,
                              "p50": sum(x[0] * x[2] for x in lat) / w if lat else None,
                              "p90": sum(x[1] * x[2] for x in lat) / w if lat else None,
-                             "uptime": (conn_s or 0) / max(span[1] - span[0], 1), "disconnects": disc})
+                             "uptime": (conn_s or 0) / max(win_s or 0, 1), "disconnects": disc})   # over MEASURED time
     m = c.execute("SELECT SUM(n_all), SUM(n_router), SUM(n_decoded), SUM(n_touching), SUM(n_opps), "
                   "SUM(CASE WHEN mask LIKE '%+%' THEN n_all END) FROM mempool_mask_window").fetchone()
     out.update(unique=m[0] or 0, router=m[1] or 0, decoded=m[2] or 0, touching=m[3] or 0, opps_feed=m[4] or 0,

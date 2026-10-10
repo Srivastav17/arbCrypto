@@ -42,14 +42,15 @@ def main():
     print(f"   {'feed':<14}{'pending msgs':>14}{'first seen':>12}{'only here':>11}{'lat p50 ms':>12}{'lat p90 ms':>12}"
           f"{'connected':>11}{'disconnects':>13}")
     for n in names:
-        r = c.execute("SELECT SUM(msgs), SUM(firsts), SUM(only_here), SUM(lat_n), SUM(connected_s), SUM(disconnects) "
+        r = c.execute("SELECT SUM(msgs), SUM(firsts), SUM(only_here), SUM(lat_n), SUM(connected_s), SUM(disconnects), "
+                      "SUM(window_s) "
                       "FROM mempool_feed_window WHERE feed=? AND ts>=?", (n, since)).fetchone()
         p = c.execute("SELECT lat_p50_ms, lat_p90_ms, lat_n FROM mempool_feed_window WHERE feed=? AND ts>=? "
                       "AND lat_n>0", (n, since)).fetchall()
         w = sum(x[2] for x in p) or 1
         p50 = sum(x[0] * x[2] for x in p) / w if p else None
         p90 = sum(x[1] * x[2] for x in p) / w if p else None
-        up = (r[4] or 0) / max(hrs * 3600, 1)
+        up = (r[4] or 0) / max(r[6] or 0, 1)          # connected share of the time actually measured
         fmt = lambda v: f"{v:>12.0f}" if v is not None else f"{'-':>12}"
         print(f"   {n:<14}{r[0] or 0:>14,}{r[1] or 0:>12,}{r[2] or 0:>11,}{fmt(p50)}{fmt(p90)}{up:>10.0%}{r[5] or 0:>13}")
     tot = [sum(v[i] for v in masks.values()) for i in range(5)]
