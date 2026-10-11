@@ -87,6 +87,7 @@ class LiveExecutor:
         self.rpc = None
         self.builders = builders.configured(self.builder_urls(), CFG["builder_token"])
         self.nonce, self.nonce_at = None, 0.0
+        self.observed_at = 0.0
         self.sim = None                    # live.simulate.Simulator, set in main() when anvil is available
         self.stats = {"seen": 0, "would_trade": 0, "sent": 0}
 
@@ -154,7 +155,9 @@ class LiveExecutor:
                 if opp is not None:
                     self.handle(conn, opp)
                 self.reconcile(conn)
-                self.observe(conn)
+                if time.time() - self.observed_at >= 2:       # receipt lookups: at most every 2 s, even in bursts
+                    self.observed_at = time.time()
+                    self.observe(conn)
             except Exception as e:
                 log.warning("live executor error: %s", e)
             heartbeat(conn, "live_exec", f"{CFG['mode']}: {self.stats['seen']} seen, "
@@ -362,12 +365,16 @@ class LiveExecutor:
             return
         head = int(self.rpc.call("eth_blockNumber", []), 16)
         for r in rows:
-            if head <= r["max_block"] + 2:
-                continue
             p = json.loads(r["plan_json"])
             pools = {p["buy_pool"].lower(), p["sell_pool"].lower()}
             trig = (p.get("trigger_txs") or [p["trigger_hash"]])[-1]
+            # as soon as the trigger is mined: the landing replay needs that block's state, which free nodes keep
+            # for only ~110 blocks (~50 s) - waiting for the bundle deadline first used up half of it
             rc = self.rpc.call("eth_getTransactionReceipt", [trig]) if trig else None
+            if rc and int(rc["blockNumber"], 16) + 3 > head:
+                continue                                # the 3 transactions after it may not be visible yet
+            if not rc and head <= r["max_block"] + 2:
+                continue                                # still pending, deadline not passed
             if not rc:
                 outcome, detail = "trigger not included", f"by block {r['max_block']}"
             else:

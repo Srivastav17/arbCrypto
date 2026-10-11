@@ -17,6 +17,7 @@ built in live/builders.py, sent only through live/broadcast.py).
 """
 import json
 import math
+import os
 import threading
 import time
 
@@ -167,6 +168,8 @@ def v2_pair(a, b):
     return "0x" + keccak(b"\xff" + bytes.fromhex(PCS_V2_FACTORY) + salt + PCS_V2_INIT)[12:].hex()
 
 
+# reads of pools we do not track: one fixed node (not the tracker's, so not its rate limit), connection kept warm
+EXT_RPC = os.environ.get("EXT_RPC", "https://bsc-dataseed1.bnbchain.org")
 V3_EXT_MAX_MOVE = 0.005   # untracked v3 hop: trust the single-range estimate only up to a 0.5% sqrt-price (~1% price) move
 PCS_V3_DEPLOYER ="41ff9aa7e16b8b1a8a8dc4f0efacd93d02d071c9"
 PCS_V3_INIT = bytes.fromhex("6ce8eb472fa82df5469c6ab6d485f17c3ad13c8cd7af59b3d4a8026c5ce0f7e2")
@@ -194,6 +197,7 @@ class PendingSimulator:
         self.v3 = {(frozenset((x["t0"], x["t1"])), round(x["fee"] * 1e6)): i
                    for i, x in enumerate(p.pools) if x["dex"].startswith("pancake_v3")}
         self.ext, self.ext_lock, self.ext_s = {}, threading.Lock(), requests.Session()   # pairs we do not track
+        self.ext_warm = False
 
     def logs_for(self, swaps, states):
         """Apply every swap to `states` (a copy) and return (logs, predicted) for the pools it moved."""
@@ -258,7 +262,10 @@ class PendingSimulator:
         if hit is None or now - hit[0] > 3:
             try:
                 with self.ext_lock:
-                    res = self.ext_s.post(self.t.rpc.url, timeout=2, json=[
+                    if not self.ext_warm:
+                        self.ext_warm = True
+                        threading.Thread(target=self.keep_warm, daemon=True, name="ext_rpc_warm").start()
+                    res = self.ext_s.post(EXT_RPC, timeout=2, json=[
                         {"jsonrpc": "2.0", "id": i, "method": "eth_call", "params": [{"to": to, "data": d}, "latest"]}
                         for i, (to, d) in enumerate(calls)]).json()
                 out = [r.get("result") for r in sorted(res, key=lambda r: r["id"])]
@@ -271,6 +278,17 @@ class PendingSimulator:
             if len(self.ext) > 2000:
                 self.ext.clear()
         return hit[1]
+
+    def keep_warm(self, every_s=15):
+        """A cold HTTPS connection costs ~200 ms of handshakes; one cheap call every 15 s keeps it open (~75 ms/read)."""
+        while True:
+            time.sleep(every_s)
+            try:
+                with self.ext_lock:
+                    self.ext_s.post(EXT_RPC, timeout=2, json={"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber",
+                                                              "params": []})
+            except Exception:
+                pass
 
     def ext_hop_v3(self, a, b, fee, amt_in):
         """Output (raw) of a PancakeSwap v3 hop through a pool we do NOT track: current price and in-range liquidity

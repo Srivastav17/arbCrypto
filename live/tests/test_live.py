@@ -414,12 +414,43 @@ def t17_outcome_of_pending_opportunity():
         restore(saved)
 
 
+def t18_landing_check_starts_when_trigger_is_mined():
+    """Free nodes keep a block's state ~50 s: the landing replay must not wait for the bundle deadline."""
+    ex, conn, saved = executor("PAPER", True)
+    try:
+        chain = {"eth_blockNumber": "0x200", "eth_getTransactionCount": "0x7",
+                 ("eth_getBlockByNumber", "0x1ff"): {"transactions": ["0xtrig"]}}
+        ex.rpc = type("R", (), {"call": staticmethod(
+            lambda m, p, **k: chain[m] if m in chain else chain.get((m, p[0])))})()
+        landed = []
+        ex.sim = type("S", (), {"submit": lambda *a: None,
+                                "submit_landing": lambda self, rid, p, blk, idx: landed.append((blk, idx))})()
+        o = opp()
+        o["block"], o["target_block"], o["max_block"] = 0x1fe, 0x1ff, 0x1ff + 49    # deadline far ahead
+        o["trigger"]["txs"] = [{"hash": "0xtrig"}]
+        ex.handle(conn, o)
+        ex.observe(conn)
+        assert landed == [] and conn.execute("SELECT outcome FROM live_trades").fetchone()[0] is None, \
+            "still pending and before the deadline -> nothing yet"
+        chain[("eth_getTransactionReceipt", "0xtrig")] = {"blockNumber": "0x1ff", "transactionIndex": "0x0"}
+        ex.observe(conn)
+        assert landed == [], "mined 1 block ago -> wait until the next transactions are visible"
+        chain["eth_blockNumber"] = "0x202"
+        ex.observe(conn)
+        r = conn.execute("SELECT outcome FROM live_trades").fetchone()
+        assert landed == [(0x1ff, 0)] and r[0].startswith("trigger included"), (landed, r[0])
+        return "trigger mined 3 blocks ago, deadline still 46 blocks away -> outcome + landing replay queued now"
+    finally:
+        restore(saved)
+
+
 TESTS = [t01_defaults_never_send, t02_everything_allowed_sends, t03_each_limit_blocks,
          t04_switches_block_but_trade_is_judged, t05_kill_switch, t06_bid_is_counted,
          t07_paper_builds_everything_never_sends, t08_live_without_builder_never_sends, t09_non_flash_leg_a_blocked,
          t10_min_profit_covers_gas_and_bid, t11_blockrazor_request_format, t12_live_end_to_end_with_fake_builder,
          t13_paper_vs_live_equivalence, t14_broadcast_guard, t15_only_approved_files_can_send,
-         t16_streams_and_builder_from_config, t17_outcome_of_pending_opportunity]
+         t16_streams_and_builder_from_config, t17_outcome_of_pending_opportunity,
+         t18_landing_check_starts_when_trigger_is_mined]
 
 
 def main():
