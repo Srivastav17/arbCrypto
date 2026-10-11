@@ -24,6 +24,7 @@ from config import BSC_RPC_CALLS, DEX, TRADING as CFG
 from live import broadcast, builders, risk
 from paper import arb
 
+NONCE_EVERY_S = 3   # same in PAPER and LIVE; 1 s doubled the free node's rate-limit errors (shared with the tracker)
 log = get_logger("live_exec")
 
 SCHEMA = """
@@ -307,9 +308,9 @@ class LiveExecutor:
 
     def current_nonce(self, block=None):
         """Every bundle uses the account's CURRENT nonce (at most one competing bundle lands). Served from a cache
-        that a background thread refreshes every second - no network call on the hot path; read directly only if
-        the cache is older than 3 s."""
-        if self.nonce is None or time.time() - self.nonce_at > 3 * self.nonce_every():
+        that a background thread refreshes every NONCE_EVERY_S - no network call on the hot path; read directly only if
+        the cache is older than 3 x NONCE_EVERY_S."""
+        if self.nonce is None or time.time() - self.nonce_at > 3 * NONCE_EVERY_S:
             self.refresh_nonce()
         return self.nonce
 
@@ -323,13 +324,7 @@ class LiveExecutor:
                 self.refresh_nonce()
             except Exception as e:
                 log.warning("nonce refresh: %s", e)
-            time.sleep(self.nonce_every())
-
-    @staticmethod
-    def nonce_every():
-        """1 s when broadcasting; PAPER never sends, so the nonce cannot change - 30 s spares the free node's
-        rate limit (which also serves the pool tracker)."""
-        return 1 if broadcast.live_allowed()[0] else 30
+            time.sleep(NONCE_EVERY_S)
 
     def reconcile(self, conn):
         """After a sent bundle's deadline: did our transaction land, and what did it really make?
