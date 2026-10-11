@@ -309,7 +309,7 @@ class LiveExecutor:
         """Every bundle uses the account's CURRENT nonce (at most one competing bundle lands). Served from a cache
         that a background thread refreshes every second - no network call on the hot path; read directly only if
         the cache is older than 3 s."""
-        if self.nonce is None or time.time() - self.nonce_at > 3:
+        if self.nonce is None or time.time() - self.nonce_at > 3 * self.nonce_every():
             self.refresh_nonce()
         return self.nonce
 
@@ -323,7 +323,13 @@ class LiveExecutor:
                 self.refresh_nonce()
             except Exception as e:
                 log.warning("nonce refresh: %s", e)
-            time.sleep(1)
+            time.sleep(self.nonce_every())
+
+    @staticmethod
+    def nonce_every():
+        """1 s when broadcasting; PAPER never sends, so the nonce cannot change - 30 s spares the free node's
+        rate limit (which also serves the pool tracker)."""
+        return 1 if broadcast.live_allowed()[0] else 30
 
     def reconcile(self, conn):
         """After a sent bundle's deadline: did our transaction land, and what did it really make?
