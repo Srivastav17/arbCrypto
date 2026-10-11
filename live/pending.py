@@ -167,7 +167,8 @@ def v2_pair(a, b):
     return "0x" + keccak(b"\xff" + bytes.fromhex(PCS_V2_FACTORY) + salt + PCS_V2_INIT)[12:].hex()
 
 
-PCS_V3_DEPLOYER = "41ff9aa7e16b8b1a8a8dc4f0efacd93d02d071c9"
+V3_EXT_MAX_MOVE = 0.005   # untracked v3 hop: trust the single-range estimate only up to a 0.5% sqrt-price (~1% price) move
+PCS_V3_DEPLOYER ="41ff9aa7e16b8b1a8a8dc4f0efacd93d02d071c9"
 PCS_V3_INIT = bytes.fromhex("6ce8eb472fa82df5469c6ab6d485f17c3ad13c8cd7af59b3d4a8026c5ce0f7e2")
 
 
@@ -283,11 +284,10 @@ class PendingSimulator:
         if sqrt_p == 0 or liq == 0:
             return None
         x = amt_in * (1 - fee / 1e6)
-        if a < b:                                              # token0 in: price falls
-            new = liq * sqrt_p / (liq + x * sqrt_p)
-            return int(liq * (sqrt_p - new))
-        new = sqrt_p + x / liq
-        return int(liq * (1 / sqrt_p - 1 / new))
+        new = liq * sqrt_p / (liq + x * sqrt_p) if a < b else sqrt_p + x / liq    # token0 in: price falls
+        if abs(new / sqrt_p - 1) > V3_EXT_MAX_MOVE:
+            return None                    # would likely cross ticks: an estimate without the tick map is not trusted
+        return int(liq * (sqrt_p - new)) if a < b else int(liq * (1 / sqrt_p - 1 / new))
 
     def pool_of(self, a, b, fee, kind):
         sa, sb = self.sym.get(a), self.sym.get(b)
