@@ -324,7 +324,7 @@ class PublicMempool:
             if len(self.pending_pred) > 5000:
                 for k in sorted(self.pending_pred, key=lambda k: self.pending_pred[k][0])[:1000]:
                     del self.pending_pred[k]
-        bundle = {"hash": tx["hash"], "source": "public", "nextBlockNumber": head + 1, "maxBlockNumber": head + 2,
+        bundle = {"hash": tx["hash"], "source": "public", "nextBlockNumber": head + 1, "maxBlockNumber": head + CFG["public_deadline_blocks"],
                   "arrived_at": arrived_at, "decoded_at": time.time(),
                   "txs": [{"hash": tx["hash"], "from": tx.get("from"), "to": tx.get("to"), "value": tx.get("value"),
                            "calldata": tx.get("input"), "raw": raw, "logs": logs}]}

@@ -83,6 +83,9 @@ TRADING = {
     "max_consecutive_failures": 5,     # this many sent-but-not-landed-as-expected in a row -> kill switch
     "max_opportunity_age_s": 1.0,      # older opportunities are never sent
     "deadline_blocks": 1,              # contract reverts if the trade lands later than this many blocks ahead
+    # public-mempool triggers are mined a median ~36 blocks after we see them (24 h measurement): their bundle
+    # [their tx, our tx] stays valid this many blocks; the contract's minProfit still guards every block
+    "public_deadline_blocks": int(os.environ.get("PUBLIC_DEADLINE_BLOCKS", 50)),
     "kill_file": os.environ.get("KILL_FILE", os.path.join(os.path.dirname(__file__), "data", "KILL")),
     "contract": os.environ.get("ARB_CONTRACT", ""),                 # deployed ArbExecutorV2 address
     "owner": os.environ.get("ARB_OWNER", ""),                       # cold owner ADDRESS only (never its key)

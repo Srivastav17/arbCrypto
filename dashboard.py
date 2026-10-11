@@ -229,27 +229,30 @@ def free_pipeline(c):
         still = [p for p in plans if p.get("still_open_at_ready")]
         lat = sorted(p["ms_arrival_to_ready"] for p in plans if p.get("ms_arrival_to_ready") is not None)
         outcomes = Counter(r.get("outcome") or "pending / unknown" for r in rows)
-        paper_rows = [r for r, p in zip(rows, plans) if r.get("sim_status") == "SUCCEEDED" and p.get("still_open_at_ready")]
-        untaken = sum(1 for r, p in zip(rows, plans) if p.get("still_open_at_ready")
-                      and (r.get("outcome") or "").startswith("trigger included, gap not taken"))
+        # the real test: our exact tx replayed behind the trigger in the block where the trigger actually landed
+        paper_rows = [r for r in rows if r.get("land_status") == "SUCCEEDED"]
+        untaken_rows = [r for r in paper_rows if r.get("outcome") != "taken by another bot"]
+        untaken = len(untaken_rows)
         out["s6"] = {"opps": len(rows), "would_trade": sum(r["would_trade"] for r in rows),
                      "still_open": len(still), "checked": sum(1 for p in plans if p.get("still_open_at_ready") is not None),
                      "lat_p50": lat[len(lat) // 2] if lat else None, "lat_p90": lat[int(0.9 * (len(lat) - 1))] if lat else None,
                      "untaken": untaken, "outcomes": outcomes.most_common(5),
                      "theoretical": sum(r["gross_usd"] - r["gas_usd"] for r in rows),
-                     "paper": sum(r["sim_net_usd"] or 0 for r in paper_rows), "paper_n": len(paper_rows),
+                     "paper": sum(r.get("land_net_usd") or 0 for r in untaken_rows), "paper_n": untaken,
+                     "paper_any": sum(r.get("land_net_usd") or 0 for r in paper_rows), "paper_any_n": len(paper_rows),
+                     "land": Counter(r.get("land_status") or "not yet checked" for r in rows).most_common(),
                      "sim": Counter(r.get("sim_status") or "not run" for r in rows).most_common()}
         out["recent"] = [{"ts": r["ts"], "route": r["route"], "trade_usd": r["trade_usd"], "gross_usd": r["gross_usd"],
                           "net_after_bid_usd": r["net_after_bid_usd"], "ms": p.get("ms_arrival_to_ready"),
                           "still_open": p.get("still_open_at_ready"), "outcome": r.get("outcome"),
-                          "sim": r.get("sim_status"), "would_trade": r["would_trade"]}
+                          "sim": r.get("land_status") or r.get("sim_status"), "would_trade": r["would_trade"]}
                          for r, p in list(zip(rows, plans))[:20]]
     s6 = out["s6"] or {}
     proven = out["hours"] >= 24 and s6.get("untaken", 0) > 0 and s6.get("paper", 0) > 0
     out["verdict"] = ("PROVEN on this data" if proven else
                       "NOT PROVEN yet - " + ("measuring (under 24 h); " if out["hours"] < 24 else "")
                       + ("no opportunity found yet" if not s6.get("opps") else
-                         "no opportunity was still open at paper-ready and untaken" if not s6.get("untaken")
+                         "no trade succeeded at the block where its trigger landed (untaken)" if not s6.get("untaken")
                          else "no positive paper profit")).rstrip("; ")
     return out
 

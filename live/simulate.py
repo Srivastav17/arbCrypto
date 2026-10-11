@@ -60,26 +60,41 @@ class Simulator:
             raise RuntimeError("anvil not configured")
         threading.Thread(target=self.run, daemon=True, name="live_sim").start()
 
+    def submit_landing(self, row_id, plan, block, tx_index):
+        """Replay the block where the trigger REALLY landed, up to and including the trigger, then OUR exact signed
+        transaction right behind it: the true answer to 'would the bundle have worked'."""
+        try:
+            self.q.put_nowait(("landing", row_id, plan, {"block": block, "tx_index": tx_index}))
+        except queue.Full:
+            log.warning("simulation queue full - landing check %s skipped", plan["opp_id"])
+
     def submit(self, row_id, plan, opp):
         try:
-            self.q.put_nowait((row_id, plan, opp))
+            self.q.put_nowait(("ready", row_id, plan, opp))
         except queue.Full:
             log.warning("simulation queue full - plan %s not simulated", plan["opp_id"])
 
     def run(self):
         conn = db()
         while True:
-            row_id, plan, opp = self.q.get()
+            kind, row_id, plan, opp = self.q.get()
             t0 = time.time()
             try:
-                res = self.simulate(plan, opp)
+                if kind == "landing":
+                    res = self.simulate(dict(plan, source="post-block", block=opp["block"],
+                                             tx_index=opp["tx_index"]), {})
+                else:
+                    res = self.simulate(plan, opp)
             except Exception as e:
                 res = {"status": "ERROR", "reason": str(e)[:200]}
             res["latency"] = time.time() - t0
-            conn.execute("UPDATE live_trades SET sim_status=?, sim_reason=?, sim_gas_used=?, sim_profit_tokens=?, "
-                         "sim_net_usd=?, sim_latency_s=? WHERE id=?",
+            col = "land" if kind == "landing" else "sim"
+            conn.execute(f"UPDATE live_trades SET {col}_status=?, {col}_reason=?, {col}_gas_used=?, "
+                         f"{col}_profit_tokens=?, {col}_net_usd=? WHERE id=?",
                          (res["status"], res.get("reason", ""), res.get("gas_used"), res.get("profit_tokens"),
-                          res.get("net_usd"), res["latency"], row_id))
+                          res.get("net_usd"), row_id))
+            if kind == "ready":
+                conn.execute("UPDATE live_trades SET sim_latency_s=? WHERE id=?", (res["latency"], row_id))
             conn.commit()
             log.info("SIM %s %s: %s %s", plan["opp_id"], plan["route"], res["status"], res.get("reason", ""))
 
@@ -110,7 +125,9 @@ class Simulator:
             else:
                 return {"status": "NOT REPRODUCIBLE",
                         "reason": "stream gave neither state changes nor the trigger's from/to/calldata"}
-            fork_block, ts, coinbase = head, None, None
+            fork_block, ts, coinbase = p["block"], None, None          # the head when the gap was detected
+            if head - fork_block > PAPER["max_state_age_blocks"]:
+                return {"status": "NOT REPRODUCIBLE", "reason": f"block {fork_block} is {head - fork_block} blocks old"}
         notes = []
         with self.open_fork(fork_block) as fork:
             fork.rpc("evm_setAutomine", [False])       # everything below lands in ONE block, like the real one

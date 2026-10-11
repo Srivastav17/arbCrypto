@@ -77,25 +77,30 @@ def main():
     if life:
         print(f"Trigger mined vs target block: median {statistics.median(life)} block(s)")
 
-    open_ids = {id(p) for p in still}
-    lower = sum(1 for r, p in zip(rows, P) if id(p) in open_ids and (r.get("outcome") or "").startswith(
-        "trigger included, gap not taken"))
-    upper = sum(1 for r, p in zip(rows, P) if id(p) in open_ids and (r.get("outcome") or "").startswith(
-        ("trigger included", "taken by another bot")))
-    print(f"\nEstimated capture rate: between {pct(lower, n)} (open at ready AND nobody else took it) and "
-          f"{pct(upper, n)} (open at ready AND the trigger landed - we would have had to win the race)")
+    # The REAL test: our exact signed transaction replayed right behind the trigger in the block where the trigger
+    # actually landed (land_status). EXPIRED = the trigger landed after our bundle's last valid block.
+    land = {}
+    for r in rows:
+        land[r.get("land_status") or "not yet checked"] = land.get(r.get("land_status") or "not yet checked", 0) + 1
+    print(f"\nAt the block where the trigger REALLY landed (our exact tx replayed behind it): {land}")
+    ok_land = [r for r in rows if r.get("land_status") == "SUCCEEDED"]
+    upper = len(ok_land)
+    lower = sum(1 for r in ok_land if r.get("outcome") != "taken by another bot")
+    print(f"Estimated capture rate: between {pct(lower, n)} (would have succeeded AND no other bot took the gap) and "
+          f"{pct(upper, n)} (would have succeeded - if we won the race for that position)")
 
     theo = sum(r["gross_usd"] - r["gas_usd"] for r in rows)
     theo_bid = sum(r["net_after_bid_usd"] for r in rows)
-    sims = [r for r, p in zip(rows, P) if r.get("sim_status") == "SUCCEEDED" and id(p) in open_ids]
-    paper = sum(r["sim_net_usd"] or 0 for r in sims)
+    paper = sum(r.get("land_net_usd") or 0 for r in ok_land)
+    paper_untaken = sum(r.get("land_net_usd") or 0 for r in ok_land if r.get("outcome") != "taken by another bot")
     print(f"Theoretical profit (all opportunities, S6 net of gas): ${theo:,.2f}; after the builder bid: ${theo_bid:,.2f}")
-    print(f"Paper profit (exact transaction executed on the fork AND still open at ready): ${paper:,.2f} "
-          f"from {len(sims)} trades")
+    print(f"Paper profit (exact tx succeeded at the real landing block, after gas and bid): ${paper:,.2f} from "
+          f"{upper} trades; of which with no competing bot: ${paper_untaken:,.2f} from {lower}")
     sim_counts = {}
     for r in rows:
         sim_counts[r.get("sim_status") or "not run"] = sim_counts.get(r.get("sim_status") or "not run", 0) + 1
-    print(f"Fork execution results: {sim_counts}")
+    print(f"Fork execution at detection time: {sim_counts}")
+    paper = paper_untaken
 
     proven = hrs >= 24 and lower > 0 and paper > 0
     print("\nVERDICT: " + ("PROVEN on this data - profitable transactions were prepared while still open and nobody "

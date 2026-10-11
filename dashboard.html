@@ -379,7 +379,7 @@ async function load() {
   document.getElementById("kf0").innerHTML = `<span class="${(fr.verdict || "").startsWith("PROVEN") ? "pos" : "neg"}">${esc(fr.verdict || "measuring")}</span>`;
   kv("kvf0", [["Measured", dur((fr.hours || 0) / 24)], ["Mode", "PAPER (nothing sent)"],
     ["Prediction accuracy", fr.acc_n ? `${fr.acc_ok}/${fr.acc_n} within 0.01%` : "–"],
-    ["Theoretical profit", money(s6n.theoretical || 0)], ["Paper profit (open at ready)", money(s6n.paper || 0)]]);
+    ["Theoretical profit", money(s6n.theoretical || 0)], ["Paper profit (succeeded at landing, untaken)", money(s6n.paper || 0)]]);
   document.getElementById("kf1").innerHTML = `${(fr.unique || 0).toLocaleString()} <small>unique pending txs</small>`;
   kv("kvf1", [["Feeds", (fr.feeds || []).map(x => esc(x.name)).join(", ") || "–"],
     ["Seen by 2+ feeds", pct(fr.multi_share || 0, 1)], ["DEX router swaps", (fr.router || 0).toLocaleString()],
@@ -388,8 +388,9 @@ async function load() {
   kv("kvf2", [["Pass risk checks (would trade)", s6n.would_trade || 0],
     ["Arrival → paper-ready (p50 / p90)", s6n.lat_p50 == null ? "–" : `${Math.round(s6n.lat_p50)} / ${Math.round(s6n.lat_p90)} ms`],
     ["Still open at ready", s6n.checked ? `${s6n.still_open}/${s6n.checked}` : "–"],
-    ["Open at ready & nobody took it", s6n.untaken || 0],
-    ["Paper trades counted", s6n.paper_n || 0],
+    ["At real landing block", (s6n.land || []).map(([k, n]) => `${n}× ${esc(k)}`).join("<br>") || "–"],
+    ["Succeeded & no other bot took it", s6n.untaken || 0],
+    ["Paper profit if we won every race", `${money(s6n.paper_any || 0)} (${s6n.paper_any_n || 0})`],
     ["On-chain outcomes", (s6n.outcomes || []).map(([k, n]) => `${n}× ${esc(k)}`).join("<br>") || "–"]]);
   table("tf1", [["Feed", r => esc(r.name)], ["Pending msgs", r => (r.msgs || 0).toLocaleString(), "num"],
     ["First seen", r => (r.firsts || 0).toLocaleString(), "num"], ["Only this feed", r => (r.only || 0).toLocaleString(), "num"],
@@ -400,7 +401,7 @@ async function load() {
     ["Gross", r => usd(r.gross_usd, 4), "num"], ["Net after gas+bid", r => money(r.net_after_bid_usd), "num"],
     ["Arrival→ready", r => nz(r.ms, v => `${Math.round(v)} ms`), "num"],
     ["Open at ready", r => r.still_open == null ? "–" : (r.still_open ? `<span class="tag good">yes</span>` : `<span class="tag warn">no</span>`)],
-    ["Fork result", r => esc(r.sim || "–")], ["Outcome", r => esc(r.outcome || "pending")]],
+    ["At landing block", r => esc(r.sim || "–")], ["Outcome", r => esc(r.outcome || "pending")]],
     fr.recent || [], "No S6 opportunity from free pending trades yet.");
 
   const pp = d.paper;

@@ -175,8 +175,34 @@ def t7_still_open_at_ready():
         tl.restore(saved)
 
 
+def t8_public_deadline_and_warm_nonce():
+    import time as _t
+    from config import TRADING
+    ex, conn, saved = tl.executor("PAPER", True)
+    try:
+        calls = []
+        ex.rpc = type("R", (), {"call": staticmethod(lambda m, prm, **k: calls.append(m) or "0x7")})()
+        ex.refresh_nonce()                                       # what the background thread does every second
+        calls.clear()
+        o = tl.opp()
+        o["target_block"], o["max_block"] = 101, 100 + TRADING["public_deadline_blocks"]
+        o["trigger"] = {"hash": "0xaa", "source": "public", "txs": [{"hash": "0xaa", "raw": "0xf1"}]}
+        t0 = _t.time()
+        p = ex.plan(conn, o, _t.time())
+        ms = (_t.time() - t0) * 1000
+        assert p["max_block"] == 101 + TRADING["public_deadline_blocks"] - 1, p["max_block"]
+        assert p["_request"]["json"]["params"][0]["maxBlockNumber"] == p["max_block"]
+        assert "eth_getTransactionCount" not in calls, "nonce fetched on the hot path"
+        assert p["nonce"] == 7
+        return (f"public trigger: bundle valid blocks 101..{p['max_block']}; nonce from the warm cache (no network "
+                f"call); plan() took {ms:.1f} ms")
+    finally:
+        tl.restore(saved)
+
+
 TESTS = [t1_decode_v2_router, t2_decode_v3_and_multicall, t3_raw_transaction_rebuilt, t4_v3_state_matches_s6_walk,
-         t5_free_builder_request, t6_executor_free_route_paper_vs_live, t7_still_open_at_ready]
+         t5_free_builder_request, t6_executor_free_route_paper_vs_live, t7_still_open_at_ready,
+         t8_public_deadline_and_warm_nonce]
 
 
 def main():

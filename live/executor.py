@@ -39,7 +39,9 @@ CREATE INDEX IF NOT EXISTS ix_live_ts ON live_trades (ts);
 NEW_COLUMNS = (("opp_id", "TEXT"), ("source", "TEXT"), ("dispatch", "TEXT"), ("plan_json", "TEXT"),
                ("sim_status", "TEXT"), ("sim_reason", "TEXT"), ("sim_gas_used", "INTEGER"),
                ("sim_profit_tokens", "REAL"), ("sim_net_usd", "REAL"), ("sim_latency_s", "REAL"),
-               ("outcome", "TEXT"), ("outcome_detail", "TEXT"))
+               ("outcome", "TEXT"), ("outcome_detail", "TEXT"),
+               ("land_status", "TEXT"), ("land_reason", "TEXT"), ("land_gas_used", "INTEGER"),
+               ("land_profit_tokens", "REAL"), ("land_net_usd", "REAL"))
 
 BID = "(address,address,uint256,uint256)"     # target (proxyBid contract), refundAddress, refundCfg, value (wei)
 NO_BID = ("0x" + "0" * 40, "0x" + "0" * 40, 0, 0)
@@ -83,7 +85,7 @@ class LiveExecutor:
         self.wallet = None
         self.rpc = None
         self.builders = builders.configured(self.builder_urls(), CFG["builder_token"])
-        self.nonce, self.nonce_block = None, -1
+        self.nonce, self.nonce_at = None, 0.0
         self.sim = None                    # live.simulate.Simulator, set in main() when anvil is available
         self.stats = {"seen": 0, "would_trade": 0, "sent": 0}
 
@@ -131,6 +133,9 @@ class LiveExecutor:
                 self.wallet = load_executor(CFG["keystore"], CFG["keystore_password_file"])
             except Exception as e:
                 log.warning("executor key not loaded: %s", type(e).__name__)   # never log key material
+        if self.wallet is not None:                    # keep the nonce warm off the hot path
+            import threading
+            threading.Thread(target=self.nonce_loop, daemon=True, name="nonce").start()
         try:
             from live.simulate import Simulator
             self.sim = Simulator(self.pools)
@@ -170,7 +175,8 @@ class LiveExecutor:
         min_profit_usd = d.numbers["gas_usd"] + d.numbers["bid_usd"] + CFG["min_net_profit_usd"]
         min_profit = int(min_profit_usd / e["x_usd"] * 10 ** dec[x])
         target = opp.get("target_block", opp["block"] + 1)
-        max_block = min(target + CFG["deadline_blocks"] - 1, opp.get("max_block", target + CFG["deadline_blocks"]))
+        window = CFG["public_deadline_blocks"] if trig.get("source") == "public" else CFG["deadline_blocks"]
+        max_block = min(target + window - 1, opp.get("max_block", target + window))
         bid, gas_price = NO_BID, int(CFG["gas_price_gwei"] * 1e9)
         bid_wei = int(min(d.numbers["bid_usd"] / e["bnb_usd"], CFG["max_bid_bnb"]) * 1e18) if e["bnb_usd"] else 0
         if trig.get("proxy_bid"):                      # paid private stream: bid paid inside the contract (proxyBid)
@@ -299,13 +305,25 @@ class LiveExecutor:
         conn.commit()
         return cur.lastrowid
 
-    def current_nonce(self, block):
-        """Every bundle competing for the same block uses the account's CURRENT nonce (at most one of them lands).
-        Re-read once per target block, so a landed trade moves the next bundles to the next nonce."""
-        if block != self.nonce_block:
-            self.nonce = int(self.rpc.call("eth_getTransactionCount", [self.wallet.address, "latest"]), 16)
-            self.nonce_block = block
+    def current_nonce(self, block=None):
+        """Every bundle uses the account's CURRENT nonce (at most one competing bundle lands). Served from a cache
+        that a background thread refreshes every second - no network call on the hot path; read directly only if
+        the cache is older than 3 s."""
+        if self.nonce is None or time.time() - self.nonce_at > 3:
+            self.refresh_nonce()
         return self.nonce
+
+    def refresh_nonce(self):
+        self.nonce = int(self.rpc.call("eth_getTransactionCount", [self.wallet.address, "latest"]), 16)
+        self.nonce_at = time.time()
+
+    def nonce_loop(self):
+        while True:
+            try:
+                self.refresh_nonce()
+            except Exception as e:
+                log.warning("nonce refresh: %s", e)
+            time.sleep(1)
 
     def reconcile(self, conn):
         """After a sent bundle's deadline: did our transaction land, and what did it really make?
@@ -365,6 +383,13 @@ class LiveExecutor:
                         detail = f"block {blk}: trigger tx {idx}, taken {k} tx later by {rk['from']} via {rk['to']}"
                         break
             conn.execute("UPDATE live_trades SET outcome=?, outcome_detail=? WHERE id=?", (outcome, detail, r["id"]))
+            if rc:
+                blk, idx = int(rc["blockNumber"], 16), int(rc["transactionIndex"], 16)
+                if blk > p["max_block"]:
+                    conn.execute("UPDATE live_trades SET land_status='EXPIRED', land_reason=? WHERE id=?",
+                                 (f"trigger landed in block {blk}, our bundle was valid until {p['max_block']}", r["id"]))
+                elif self.sim is not None and p.get("raw_tx"):
+                    self.sim.submit_landing(r["id"], p, blk, idx)
             conn.commit()
 
     # ---- limits read from what actually happened ----

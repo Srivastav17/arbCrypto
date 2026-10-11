@@ -136,6 +136,8 @@ class MultiFeed:
 
     # ---------------------------------------------------------------- feeds
     def run_feed(self, feed):
+        if feed.url.startswith("http"):
+            return self.run_http_feed(feed)
         backoff = 1
         while True:
             try:
@@ -158,6 +160,37 @@ class MultiFeed:
                     feed.connected_s += time.time() - feed.connected_at
                     feed.connected_at = None
                 log.warning("feed %s: %s - reconnecting in %ds", feed.name, str(e)[:120], backoff)
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 30)
+
+    def run_http_feed(self, feed, poll_s=0.5):
+        """HTTP-only node: eth_newPendingTransactionFilter + eth_getFilterChanges polling (hashes; bodies are fetched
+        through the body queue). The filter is re-created whenever the node forgets it."""
+        s, backoff, fid = requests.Session(), 1, None
+        call = lambda m, p: s.post(feed.url, json={"jsonrpc": "2.0", "id": 1, "method": m, "params": p}, timeout=10).json()
+        while True:
+            try:
+                if fid is None:
+                    r = call("eth_newPendingTransactionFilter", [])
+                    if "result" not in r:
+                        raise RuntimeError(f"pending filter refused: {r.get('error')}")
+                    fid, feed.connected_at, backoff = r["result"], time.time(), 1
+                    log.info("feed %s polling (HTTP filter)", feed.name)
+                r = call("eth_getFilterChanges", [fid])
+                if "result" not in r:
+                    raise RuntimeError(f"filter lost: {r.get('error')}")
+                now = time.time()
+                for h in r["result"]:
+                    self.observe(feed, h, now)
+                time.sleep(poll_s)
+            except Exception as e:
+                fid = None
+                feed.errors += 1
+                if feed.connected_at:
+                    feed.disconnects += 1
+                    feed.connected_s += time.time() - feed.connected_at
+                    feed.connected_at = None
+                log.warning("feed %s: %s - retrying in %ds", feed.name, str(e)[:120], backoff)
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 30)
 
