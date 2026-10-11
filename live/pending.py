@@ -167,6 +167,17 @@ def v2_pair(a, b):
     return "0x" + keccak(b"\xff" + bytes.fromhex(PCS_V2_FACTORY) + salt + PCS_V2_INIT)[12:].hex()
 
 
+PCS_V3_DEPLOYER = "41ff9aa7e16b8b1a8a8dc4f0efacd93d02d071c9"
+PCS_V3_INIT = bytes.fromhex("6ce8eb472fa82df5469c6ab6d485f17c3ad13c8cd7af59b3d4a8026c5ce0f7e2")
+
+
+def v3_pool(a, b, fee):
+    """PancakeSwap v3 pool address (CREATE2 by the pool deployer), no RPC."""
+    t0, t1 = sorted((a.lower(), b.lower()))
+    salt = keccak(encode(["address", "address", "uint24"], [t0, t1, fee]))
+    return "0x" + keccak(b"\xff" + bytes.fromhex(PCS_V3_DEPLOYER) + salt + PCS_V3_INIT)[12:].hex()
+
+
 def word(v):
     return (v % (1 << 256)).to_bytes(32, "big").hex()
 
@@ -195,9 +206,11 @@ class PendingSimulator:
                 for j, (a, b, fee) in enumerate(hops):
                     out.append((a, b, fee, amt))
                     nxt = self.hop(a, b, fee, amt, states, dry=True)
-                    if nxt is None and sw["kind"] == "v2" and self.pool_of(a, b, fee, "v2") is None \
-                            and any(self.pool_of(x, y, f, "v2") is not None for x, y, f in hops[j + 1:]):
-                        nxt = self.ext_hop(a, b, amt)          # e.g. TOKEN -> BTCB (not ours) -> USDT (ours)
+                    kind = sw["kind"]
+                    if nxt is None and self.pool_of(a, b, fee, kind) is None \
+                            and any(self.pool_of(x, y, f, kind) is not None for x, y, f in hops[j + 1:]):
+                        # e.g. TOKEN -> BTCB (pool not ours) -> USDT (ours)
+                        nxt = self.ext_hop(a, b, amt) if kind == "v2" else self.ext_hop_v3(a, b, fee, amt)
                     amt = nxt
                     if amt is None:
                         break
@@ -227,28 +240,54 @@ class PendingSimulator:
         our pool is known. Reserves read once per pair per ~block (cached 3 s); None if unknown or unreadable.
         Fee-on-transfer tokens make this an over-estimate - the fork checks use the real transaction."""
         pair = v2_pair(a, b)
-        now = time.time()
-        hit = self.ext.get(pair)
-        if hit is None or now - hit[0] > 3:
-            try:
-                with self.ext_lock:
-                    r = self.ext_s.post(self.t.rpc.url, timeout=2, json={
-                        "jsonrpc": "2.0", "id": 1, "method": "eth_call",
-                        "params": [{"to": pair, "data": "0x0902f1ac"}, "latest"]}).json().get("result")  # getReserves
-            except Exception:
-                return None
-            if not r or len(r) < 130:
-                return None                                    # no such pair
-            hit = (now, int(r[2:66], 16), int(r[66:130], 16))
-            self.ext[pair] = hit
-            if len(self.ext) > 2000:
-                self.ext.clear()
-        r0, r1 = hit[1:]
+        r = self.ext_read(pair, [(pair, "0x0902f1ac")])                                  # getReserves()
+        if r is None or len(r[0]) < 130:
+            return None
+        r0, r1 = int(r[0][2:66], 16), int(r[0][66:130], 16)
         rin, rout = (r0, r1) if a < b else (r1, r0)            # token0 = lower address
         if rin == 0 or rout == 0:
             return None
         x = amt_in * 9975
         return x * rout // (rin * 10000 + x)                   # PancakeSwap v2 (0.25%)
+
+    def ext_read(self, key, calls):
+        """eth_call results (hex) for [(to, data)], cached 3 s under `key`; None if any call fails."""
+        now = time.time()
+        hit = self.ext.get(key)
+        if hit is None or now - hit[0] > 3:
+            try:
+                with self.ext_lock:
+                    res = self.ext_s.post(self.t.rpc.url, timeout=2, json=[
+                        {"jsonrpc": "2.0", "id": i, "method": "eth_call", "params": [{"to": to, "data": d}, "latest"]}
+                        for i, (to, d) in enumerate(calls)]).json()
+                out = [r.get("result") for r in sorted(res, key=lambda r: r["id"])]
+            except Exception:
+                return None
+            if len(out) != len(calls) or any(not r or len(r) < 66 for r in out):
+                return None                                    # no such pool
+            hit = (now, out)
+            self.ext[key] = hit
+            if len(self.ext) > 2000:
+                self.ext.clear()
+        return hit[1]
+
+    def ext_hop_v3(self, a, b, fee, amt_in):
+        """Output (raw) of a PancakeSwap v3 hop through a pool we do NOT track: current price and in-range liquidity
+        only (no tick crossing - fine for the small hops seen in multi-hop swaps; large ones are over-estimated,
+        the fork checks use the real transaction). None if unknown."""
+        pool = v3_pool(a, b, fee)
+        r = self.ext_read(pool, [(pool, "0x3850c7bd"), (pool, "0x1a686502")])           # slot0(), liquidity()
+        if r is None:
+            return None
+        sqrt_p, liq = int(r[0][2:66], 16) / 2 ** 96, int(r[1][2:66], 16)
+        if sqrt_p == 0 or liq == 0:
+            return None
+        x = amt_in * (1 - fee / 1e6)
+        if a < b:                                              # token0 in: price falls
+            new = liq * sqrt_p / (liq + x * sqrt_p)
+            return int(liq * (sqrt_p - new))
+        new = sqrt_p + x / liq
+        return int(liq * (1 / sqrt_p - 1 / new))
 
     def pool_of(self, a, b, fee, kind):
         sa, sb = self.sym.get(a), self.sym.get(b)
