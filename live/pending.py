@@ -20,6 +20,7 @@ import math
 import threading
 import time
 
+import requests
 import rlp
 import websocket
 from eth_abi import decode, encode
@@ -155,6 +156,17 @@ def v3_walk_state(sqrt_p, liq, tick, tm, zero_for_one, net_in):
             return None
 
 
+PCS_V2_FACTORY = "ca143ce32fe78f1f7019d7d551a6402fc5350c73"
+PCS_V2_INIT = bytes.fromhex("00fb7f630766e6a796048ea87d01acd3068e8ff67d078148a3fa3f4a84f69bd5")
+
+
+def v2_pair(a, b):
+    """PancakeSwap v2 pair address (CREATE2), no RPC."""
+    t0, t1 = sorted((a.lower(), b.lower()))
+    salt = keccak(bytes.fromhex(t0[2:]) + bytes.fromhex(t1[2:]))
+    return "0x" + keccak(b"\xff" + bytes.fromhex(PCS_V2_FACTORY) + salt + PCS_V2_INIT)[12:].hex()
+
+
 def word(v):
     return (v % (1 << 256)).to_bytes(32, "big").hex()
 
@@ -169,6 +181,7 @@ class PendingSimulator:
         self.v2 = {frozenset((x["t0"], x["t1"])): i for i, x in enumerate(p.pools) if x["dex"] == "pancake_v2"}
         self.v3 = {(frozenset((x["t0"], x["t1"])), round(x["fee"] * 1e6)): i
                    for i, x in enumerate(p.pools) if x["dex"].startswith("pancake_v3")}
+        self.ext, self.ext_lock, self.ext_s = {}, threading.Lock(), requests.Session()   # pairs we do not track
 
     def logs_for(self, swaps, states):
         """Apply every swap to `states` (a copy) and return (logs, predicted) for the pools it moved."""
@@ -179,9 +192,13 @@ class PendingSimulator:
                 hops = self.exact_out_inputs(hops, sw["amount"], states)
             else:
                 amt, out = sw["amount"], []
-                for a, b, fee in hops:
+                for j, (a, b, fee) in enumerate(hops):
                     out.append((a, b, fee, amt))
-                    amt = self.hop(a, b, fee, amt, states, dry=True)
+                    nxt = self.hop(a, b, fee, amt, states, dry=True)
+                    if nxt is None and sw["kind"] == "v2" and self.pool_of(a, b, fee, "v2") is None \
+                            and any(self.pool_of(x, y, f, "v2") is not None for x, y, f in hops[j + 1:]):
+                        nxt = self.ext_hop(a, b, amt)          # e.g. TOKEN -> BTCB (not ours) -> USDT (ours)
+                    amt = nxt
                     if amt is None:
                         break
                 hops = out
@@ -204,6 +221,34 @@ class PendingSimulator:
                                  "data": "0x" + word(0) + word(0) + word(sq) + word(int(st["L"])) + word(st["tick"])})
                     predicted[k] = {"sqrt": sq, "tick": st["tick"], "L": int(st["L"])}
         return logs, predicted
+
+    def ext_hop(self, a, b, amt_in):
+        """Output (raw) of a PancakeSwap v2 hop through a pair we do NOT track, so a multi-hop swap's amount reaching
+        our pool is known. Reserves read once per pair per ~block (cached 3 s); None if unknown or unreadable.
+        Fee-on-transfer tokens make this an over-estimate - the fork checks use the real transaction."""
+        pair = v2_pair(a, b)
+        now = time.time()
+        hit = self.ext.get(pair)
+        if hit is None or now - hit[0] > 3:
+            try:
+                with self.ext_lock:
+                    r = self.ext_s.post(self.t.rpc.url, timeout=2, json={
+                        "jsonrpc": "2.0", "id": 1, "method": "eth_call",
+                        "params": [{"to": pair, "data": "0x0902f1ac"}, "latest"]}).json().get("result")  # getReserves
+            except Exception:
+                return None
+            if not r or len(r) < 130:
+                return None                                    # no such pair
+            hit = (now, int(r[2:66], 16), int(r[66:130], 16))
+            self.ext[pair] = hit
+            if len(self.ext) > 2000:
+                self.ext.clear()
+        r0, r1 = hit[1:]
+        rin, rout = (r0, r1) if a < b else (r1, r0)            # token0 = lower address
+        if rin == 0 or rout == 0:
+            return None
+        x = amt_in * 9975
+        return x * rout // (rin * 10000 + x)                   # PancakeSwap v2 (0.25%)
 
     def pool_of(self, a, b, fee, kind):
         sa, sb = self.sym.get(a), self.sym.get(b)
