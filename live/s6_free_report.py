@@ -16,6 +16,9 @@ import time
 
 from common import db
 from live import mempool_report
+from config import TRADING
+
+TRADING_RUN_SINCE = TRADING["run_since"]
 
 
 def pct(a, b):
@@ -29,7 +32,7 @@ def q(vals, p):
 
 def main():
     hours = float(sys.argv[1]) if len(sys.argv) > 1 else None
-    since = time.time() - hours * 3600 if hours else 0
+    since = time.time() - hours * 3600 if hours else TRADING_RUN_SINCE        # default: the current run only
     mempool_report.main()
     c = db()
     print("\n" + "=" * 100 + "\nS6 ON FREE PENDING TRANSACTIONS (PAPER)\n" + "=" * 100)

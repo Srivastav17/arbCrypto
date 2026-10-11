@@ -257,7 +257,7 @@ class LiveExecutor:
         self.stats["would_trade"] += p["would_trade"]
         how, status, bundle_id = self.dispatch(p)
         row_id = self.record(conn, p, how, status, bundle_id)
-        if self.sim is not None and p["raw_tx"]:
+        if self.sim is not None and p["raw_tx"] and p["source"] == "pending":   # post-block can't be sent live
             self.sim.submit(row_id, p, opp)
         log.info("%s %s %s net after bid $%.4f: %s | %s", CFG["mode"], status.upper(), p["route"],
                  p["net_after_bid_usd"], "; ".join(p["trade_reasons"] + p["setup_missing"]) or "all checks passed",

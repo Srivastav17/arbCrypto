@@ -15,12 +15,14 @@ import time
 
 from common import db
 from config import TRADING
+
+TRADING_RUN_SINCE = TRADING["run_since"]
 from live.feeds import parse_feeds
 
 
 def main():
     hours = float(sys.argv[1]) if len(sys.argv) > 1 else None
-    since = time.time() - hours * 3600 if hours else 0
+    since = time.time() - hours * 3600 if hours else TRADING_RUN_SINCE        # default: the current run only
     c = db()
     if not c.execute("SELECT name FROM sqlite_master WHERE name='mempool_mask_window'").fetchone():
         print("no multi-feed measurements yet")

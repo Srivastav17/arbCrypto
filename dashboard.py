@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from common import ROOT, db, get_logger, get_state, init_db, strategy_days
 from analysis_s6 import analyse
 from s2_cross import cap_counts, rebalance_summary, robustness
-from config import DEX as DEX_CFG, FUNDING, USD_INR, XFUND
+from config import DEX as DEX_CFG, FUNDING, TRADING, USD_INR, XFUND
 
 PORT = 8050
 log = get_logger("dashboard")
@@ -201,30 +201,33 @@ def free_pipeline(c):
            "touching": 0, "opps_feed": 0, "acc_n": 0, "acc_ok": 0, "s6": None, "recent": []}
     if not has("mempool_feed_window"):
         return out
-    span = c.execute("SELECT MIN(ts - window_s), MAX(ts) FROM mempool_feed_window").fetchone()
+    rs = TRADING["run_since"]                    # current measurement run only
+    span = c.execute("SELECT MIN(ts - window_s), MAX(ts) FROM mempool_feed_window WHERE ts>=?", (rs,)).fetchone()
     if not span[0]:
         return out
     out["since"], out["hours"] = span[0], (span[1] - span[0]) / 3600
     for name, msgs, firsts, only, conn_s, disc, win_s in c.execute(
             "SELECT feed, SUM(msgs), SUM(firsts), SUM(only_here), SUM(connected_s), SUM(disconnects), SUM(window_s) "
-            "FROM mempool_feed_window GROUP BY feed ORDER BY SUM(firsts) DESC"):
-        lat = c.execute("SELECT lat_p50_ms, lat_p90_ms, lat_n FROM mempool_feed_window WHERE feed=? AND lat_n>0",
-                        (name,)).fetchall()
+            "FROM mempool_feed_window WHERE ts>=? GROUP BY feed ORDER BY SUM(firsts) DESC", (rs,)):
+        lat = c.execute("SELECT lat_p50_ms, lat_p90_ms, lat_n FROM mempool_feed_window WHERE feed=? AND lat_n>0 "
+                        "AND ts>=?", (name, rs)).fetchall()
         w = sum(x[2] for x in lat) or 1
         out["feeds"].append({"name": name, "msgs": msgs, "firsts": firsts, "only": only,
                              "p50": sum(x[0] * x[2] for x in lat) / w if lat else None,
                              "p90": sum(x[1] * x[2] for x in lat) / w if lat else None,
                              "uptime": (conn_s or 0) / max(win_s or 0, 1), "disconnects": disc})   # over MEASURED time
     m = c.execute("SELECT SUM(n_all), SUM(n_router), SUM(n_decoded), SUM(n_touching), SUM(n_opps), "
-                  "SUM(CASE WHEN mask LIKE '%+%' THEN n_all END) FROM mempool_mask_window").fetchone()
+                  "SUM(CASE WHEN mask LIKE '%+%' THEN n_all END) FROM mempool_mask_window WHERE ts>=?", (rs,)).fetchone()
     out.update(unique=m[0] or 0, router=m[1] or 0, decoded=m[2] or 0, touching=m[3] or 0, opps_feed=m[4] or 0,
                multi_share=(m[5] or 0) / max(m[0] or 0, 1))
     if has("pending_accuracy"):
-        a = c.execute("SELECT COUNT(*), SUM(rel_error < 1e-4) FROM pending_accuracy WHERE rel_error IS NOT NULL").fetchone()
+        a = c.execute("SELECT COUNT(*), SUM(rel_error < 1e-4) FROM pending_accuracy WHERE rel_error IS NOT NULL "
+                      "AND ts>=?", (rs,)).fetchone()
         out["acc_n"], out["acc_ok"] = a[0] or 0, a[1] or 0
     if has("live_trades") and "plan_json" in {r[1] for r in c.execute("PRAGMA table_info(live_trades)")}:
         rows = [dict(r) for r in c.execute(
-            "SELECT * FROM live_trades WHERE plan_json LIKE '%\"trigger_source\": \"public\"%' ORDER BY id DESC")]
+            "SELECT * FROM live_trades WHERE plan_json LIKE '%\"trigger_source\": \"public\"%' AND ts>=? "
+            "ORDER BY id DESC", (rs,))]
         plans = [json.loads(r["plan_json"]) for r in rows]
         still = [p for p in plans if p.get("still_open_at_ready")]
         lat = sorted(p["ms_arrival_to_ready"] for p in plans if p.get("ms_arrival_to_ready") is not None)
