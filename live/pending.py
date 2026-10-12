@@ -412,6 +412,9 @@ class PublicMempool:
         with self.t.lock:
             if self.t.states is None:
                 return flags
+            if tx["hash"].lower() in self.t.mined:       # already mined and applied: applying it again = fake gap
+                self.stats["already_mined"] = self.stats.get("already_mined", 0) + 1
+                return flags
             states = [dict(s, r=dict(s["r"])) if s and s.get("r") else (dict(s) if s else None) for s in self.t.states]
             logs, predicted = self.sim.logs_for(swaps, states)
             head = self.t.head

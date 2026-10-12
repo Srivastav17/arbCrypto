@@ -25,6 +25,7 @@ import time
 from eth_abi import encode
 from eth_utils import keccak, to_checksum_address
 
+import s4_dex as s4
 from common import Rpc, db, get_logger
 from config import PAPER, TRADING as CFG
 from live import deploy
@@ -35,6 +36,7 @@ from paper.fork import Fork, RpcFailed
 log = get_logger("live_sim")
 PORT = 8549                     # paper executor 8546, tests 8547, diagnostics 8548
 PLACEHOLDER_OWNER = "0x000000000000000000000000000000000000dEaD"
+SWAP_TOPICS = {s4.SYNC, s4.UNI_SWAP, s4.PCS_SWAP}
 
 
 def create_address(sender, nonce):
@@ -108,7 +110,7 @@ class Simulator:
             if head - fork_block > PAPER["max_state_age_blocks"]:
                 return {"status": "NOT REPRODUCIBLE", "reason": f"block {fork_block} is {head - fork_block} blocks old"}
             block = self.rpc.call("eth_getBlockByNumber", [hex(p["block"]), False])
-            hashes = block["transactions"][:p["tx_index"] + 1]
+            hashes = self.needed_before(p, block["transactions"], notes := [])
             raws = self.rpc.batch([("eth_getRawTransactionByHash", [h]) for h in hashes])
             if any(not r for r in raws):
                 return {"status": "NOT REPRODUCIBLE", "reason": "raw transaction unavailable"}
@@ -128,7 +130,7 @@ class Simulator:
             fork_block, ts, coinbase = p["block"], None, None          # the head when the gap was detected
             if head - fork_block > PAPER["max_state_age_blocks"]:
                 return {"status": "NOT REPRODUCIBLE", "reason": f"block {fork_block} is {head - fork_block} blocks old"}
-        notes = []
+            notes = []
         with self.open_fork(fork_block) as fork:
             fork.rpc("evm_setAutomine", [False])       # everything below lands in ONE block, like the real one
             setup = self.prepare_contract(fork, p, notes)
@@ -164,8 +166,13 @@ class Simulator:
                 if "no receipt" not in str(e):
                     raise
                 left = fork.rpc("txpool_status", [])
+                try:                                    # which ones, and their gas price - to find the cause
+                    pend = fork.rpc("txpool_inspect", []).get("pending", {})
+                    what = "; ".join(f"{a[:8]}#{int(n)}: {v[:60]}" for a, d in pend.items() for n, v in d.items())[:240]
+                except Exception:
+                    what = ""
                 return {"status": "NOT REPRODUCIBLE", "reason": f"the fork left {int(left['pending'], 16)} "
-                                                                f"transaction(s) unmined (known Anvil issue)"}
+                                                                f"transaction(s) unmined: {what}"}
             gas_used = int(rc["gasUsed"], 16)
             gas_usd = gas_used * p["gas_price_wei"] / 1e18 * p["bnb_usd"]
             if int(rc["status"], 16) == 1:
@@ -180,6 +187,28 @@ class Simulator:
                 why = arb.revert_reason(fork, p["executor"], p["contract"], p["calldata"])
             return {"status": "REVERTED", "reason": "; ".join([why] + notes), "gas_used": gas_used,
                     "net_usd": -gas_usd}
+
+    def needed_before(self, p, txs, notes):
+        """The block's transactions up to the trigger that the replay needs: those that touched our two pools or any
+        pool on the trigger's own path (any event from, or naming, that address), those from the trigger's sender
+        (its nonce), and the trigger. Everything else cannot change our result, and replaying it costs ~2 s per
+        transaction of one-by-one state fetches - longer than the ~58 s free nodes keep a block's state."""
+        idx = p["tx_index"]
+        try:
+            rcs = {r["transactionHash"].lower(): r for r in self.rpc.call("eth_getBlockReceipts", [hex(p["block"])])}
+            trig = rcs[txs[idx].lower()]
+        except Exception as e:
+            notes.append(f"all {idx} earlier transactions replayed (block receipts unavailable: {str(e)[:60]})")
+            return txs[:idx + 1]
+        pools = {p["buy_pool"].lower(), p["sell_pool"].lower()} | {
+            lg["address"].lower() for lg in trig["logs"] if lg["topics"] and lg["topics"][0] in SWAP_TOPICS}
+        padded = {"0x" + "0" * 24 + a[2:] for a in pools}
+        keep = [h for h in txs[:idx] if (r := rcs.get(h.lower())) is None or r["from"].lower() == trig["from"].lower()
+                or any(lg["address"].lower() in pools or any(t.lower() in padded for t in lg["topics"][1:])
+                       for lg in r["logs"])]
+        notes.append(f"replayed {len(keep)} of the {idx} earlier transactions (only those touching our pools, the "
+                     f"trigger's pools or its sender)")
+        return keep + [txs[idx]]
 
     @staticmethod
     def open_fork(block, attempts=3):

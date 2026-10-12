@@ -58,6 +58,10 @@ PAPER = {
                   "https://bsc-dataseed3.ninicoin.io"],
     "port": 8546,
     "max_state_age_blocks": 110,        # free nodes keep ~128 blocks of state; older = not reproducible
+    # Anvil EVM rules for the local fork. "cancun" rejects EIP-7702 (type 4) transactions that BSC already includes,
+    # so any block with one could not be replayed. "prague" (+ local no-op EIP-7002/7251 contracts, paper/fork.py):
+    # real blocks replayed 56/60 identical receipts vs 55/60 under cancun (diag_fork_replay.py, 12 Oct)
+    "hardfork": os.environ.get("FORK_HARDFORK", "prague"),
     "slippage_bps": 50,                 # leg A must deliver >= 99.5% of the predicted mid-token amount
     "min_profit": "gas",                # contract must return >= the predicted gas cost (in the start token)
     "gas_limit": 1_200_000,

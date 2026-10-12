@@ -74,7 +74,7 @@ class Fork:
         args = [exe, "--fork-url", self.source, "--port", str(self.port), "--host", "127.0.0.1",
                 "--silent", "--no-storage-caching", "--retries", "6", "--fork-retry-backoff", "500",
                 "--order", "fifo",                 # keep replayed transactions in their original order
-                "--hardfork", "cancun",            # no Ethereum Prague system calls (not part of BSC blocks)
+                "--hardfork", CFG["hardfork"],     # see PAPER["hardfork"] in config.py
                 "--timeout", "20000"]
         if block is not None:
             args += ["--fork-block-number", str(block)]
@@ -92,6 +92,12 @@ class Fork:
                 time.sleep(0.2)
         self._assert_local()
         self.chain_id = int(self.rpc("eth_chainId", []), 16)
+        if CFG["hardfork"] not in ("cancun", "shanghai", "paris", "london"):
+            # Prague+ ends every block with calls to Ethereum's validator-request contracts (EIP-7002/7251), which BSC
+            # does not have. Fetching them from the free node fails once the block's state has aged out ('missing
+            # trie node'); a local no-op contract (STOP) gives the same result - no requests - without a fetch.
+            for addr in ("0x00000961Ef480Eb55e80D19ad83579A64c007002", "0x0000BBdDc7CE488642fb579F8B00f3a590007251"):
+                self.rpc("anvil_setCode", [addr, "0x00"])
 
     def _assert_local(self):
         host = urlparse(self.url).hostname

@@ -200,9 +200,34 @@ def t8_public_deadline_and_warm_nonce():
         tl.restore(saved)
 
 
+def t9_already_mined_trigger_not_applied_twice():
+    """A pending notice that arrives after the tx was mined must not be applied on top of the state that already
+    contains it (that would create a fake gap)."""
+    import threading
+    from live.stream import PoolTracker
+    pair = "0x" + "11" * 20
+    pools = type("P", (), {})()
+    pools.pools = [{"dex": "pancake_v2", "t0": "USDT", "t1": "WBNB", "fee": 0.0025, "kind": "v2", "pair": pair}]
+    pools.by_addr, pools.dec, pools.ticks = {WBNB: "WBNB", USDT: "USDT"}, {"WBNB": 18, "USDT": 18}, {}
+    t = object.__new__(PoolTracker)
+    t.pools, t.lock, t.head, t.listeners, t.mined, t.events = pools, threading.RLock(), 100, [], {}, 0
+    t.index, t.states = {pair: 0}, [{"r": {"WBNB": 1000.0, "USDT": 600000.0}}]
+    seen = []
+    br = type("B", (), {"on_bundle": lambda self, b, ep=None: seen.append(b) or []})()
+    pm = pending.PublicMempool(t, br, "")
+    d = call("swapExactTokensForTokens(uint256,uint256,address[],address,uint256)",
+             ["uint256", "uint256", "address[]", "address", "uint256"], [10 ** 18, 1, [WBNB, USDT], WBNB, 9])
+    tx = {"hash": "0x" + "ab" * 32, "to": ROUTER, "input": d, "value": "0x0"}
+    assert pm.on_pending(dict(tx))["touching"] and len(seen) == 1, "still pending -> priced"
+    t.mined[tx["hash"]] = 101                         # what PoolTracker.on_log records when it applies the mined log
+    f = pm.on_pending(dict(tx, hash=tx["hash"].upper().replace("0X", "0x")))
+    assert not f["touching"] and len(seen) == 1 and pm.stats["already_mined"] == 1, (f, len(seen))
+    return "pending -> priced; same tx already mined (its log applied) -> skipped, no second application"
+
+
 TESTS = [t1_decode_v2_router, t2_decode_v3_and_multicall, t3_raw_transaction_rebuilt, t4_v3_state_matches_s6_walk,
          t5_free_builder_request, t6_executor_free_route_paper_vs_live, t7_still_open_at_ready,
-         t8_public_deadline_and_warm_nonce]
+         t8_public_deadline_and_warm_nonce, t9_already_mined_trigger_not_applied_twice]
 
 
 def main():

@@ -37,6 +37,7 @@ class PoolTracker:
         self.states, self.head, self.synced_at, self.events = None, 0, 0, 0
         self.gas_usd = 0.0
         self.listeners = []                    # called with every mined pool log
+        self.mined = {}                        # tx hash -> block, of recent mined txs that moved our pools
 
     def resync(self):
         url = self.rpc.url
@@ -59,6 +60,10 @@ class PoolTracker:
             s4.apply_log(self.pools, k, lg, self.states)
             self.head = max(self.head, int(lg["blockNumber"], 16))
             self.events += 1
+            # its effect is now IN the state: a late pending notice of the same tx must not be applied again
+            self.mined[(lg.get("transactionHash") or "").lower()] = self.head
+            if len(self.mined) > 10000:                  # keep ~the last 300 blocks (~2 min)
+                self.mined = {h: b for h, b in self.mined.items() if b >= self.head - 300}
         for fn in self.listeners:              # e.g. the free mempool's prediction-accuracy check
             try:
                 fn(lg)
