@@ -9,6 +9,7 @@ import traceback
 
 os.environ.setdefault("ARB_LOG", "live_tests")   # keep test output out of the production live_exec.log
 
+from eth_abi import encode  # noqa: E402
 from eth_account import Account  # noqa: E402
 
 from config import TRADING  # noqa: E402
@@ -114,6 +115,13 @@ class StubRpc:
 WALLET = Account.create()
 
 
+def chain_ok(**kw):
+    c = {"missing": [], "allowed": {p["pair"].lower() for p in StubPools.pools}, "balance": 10 ** 18,
+         "at": time.time()}
+    c.update(kw)
+    return c
+
+
 def executor(mode, enabled, with_key=True, builder_url=None):
     saved = dict(TRADING)
     TRADING.update(mode=mode, enabled=enabled, contract="0x" + "44" * 20, kill_file=os.path.join(TMP, "KILL"),
@@ -121,6 +129,7 @@ def executor(mode, enabled, with_key=True, builder_url=None):
     ex = lx.LiveExecutor()
     ex.pools, ex.rpc = StubPools(), StubRpc()
     ex.wallet = WALLET if with_key else None
+    ex.chain = chain_ok()                      # mainnet setup complete (t20 tests the on-chain check itself)
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     lx.LiveExecutor.migrate(conn)
@@ -181,9 +190,14 @@ def t10_min_profit_covers_gas_and_bid():
     try:
         ex.handle(conn, opp(gross=4.0, gas=0.02))
         r = conn.execute("SELECT * FROM live_trades").fetchone()
-        need = 0.02 + 4.0 * TRADING["builder_bid_share"] + TRADING["min_net_profit_usd"]
+        plan = json.loads(r["plan_json"])
+        planned = 0.02 + 4.0 * TRADING["builder_bid_share"]                      # gas + bid
+        worst = TRADING["gas_limit"] * plan["gas_price_wei"] / 1e18 * 600.0 + plan["bid"][3] / 1e18 * 600.0
+        need = max(planned, worst) + TRADING["min_net_profit_usd"]
         assert abs(r["min_profit_tokens"] - need) < 1e-6, (r["min_profit_tokens"], need)
-        return f"on-chain minProfit {r['min_profit_tokens']:.2f} USDT = gas + bid + min net"
+        assert abs(plan["max_paid_usd"] - worst) < 1e-9, (plan["max_paid_usd"], worst)
+        return (f"on-chain minProfit {r['min_profit_tokens']:.3f} USDT = max(gas + bid, whole gas limit + bid "
+                f"${worst:.3f}) + min net")
     finally:
         restore(saved)
 
@@ -444,13 +458,183 @@ def t18_landing_check_starts_when_trigger_is_mined():
         restore(saved)
 
 
+def public_opp(gross=4.0, gas=0.01):
+    o = opp(gross=gross, gas=gas)
+    o["trigger"] = {"hash": "0x" + "cd" * 32, "source": "public", "txs": [{"hash": "0x" + "cd" * 32, "raw": "0x02aa"}]}
+    return o
+
+
+def t19_free_route_pays_the_planned_bid():
+    """Free route: the bid is paid through the gas price. At bid_gas_units gas the builder gets the planned bid, and
+    minProfit covers paying the WHOLE gas limit at that price - a landed trade can never lose money."""
+    ex, conn, saved = executor("PAPER", False)
+    try:
+        ex.handle(conn, public_opp(gross=4.0))
+        r = conn.execute("SELECT * FROM live_trades").fetchone()
+        p = json.loads(r["plan_json"])
+        bid_wei = int(min(4.0 * TRADING["builder_bid_share"] / 600.0, TRADING["max_bid_bnb"]) * 1e18)
+        assert p["bid_method"] == "gas price" and p["bid"][3] == 0, p["bid"]
+        assert p["gas_price_wei"] == bid_wei // TRADING["bid_gas_units"], (p["gas_price_wei"], bid_wei)
+        paid_at_units = TRADING["bid_gas_units"] * p["gas_price_wei"]
+        assert abs(paid_at_units - bid_wei) <= TRADING["bid_gas_units"], "builder does not get the planned bid"
+        worst = TRADING["gas_limit"] * p["gas_price_wei"] / 1e18 * 600.0
+        assert r["min_profit_tokens"] >= worst + TRADING["min_net_profit_usd"] - 1e-9, (r["min_profit_tokens"], worst)
+        assert r["would_trade"] == 1, r["reasons"]
+        # gross so small that paying the whole gas limit could exceed it: blocked, the contract would revert anyway
+        ex.handle(conn, public_opp(gross=1.4))
+        r2 = conn.execute("SELECT * FROM live_trades ORDER BY id DESC").fetchone()
+        assert r2["would_trade"] == 0 and "minProfit" in r2["reasons"], r2["reasons"]
+        return (f"bid {bid_wei / 1e18:.5f} BNB over {TRADING['bid_gas_units']:,} gas = "
+                f"{p['gas_price_wei'] / 1e9:.2f} gwei; minProfit {r['min_profit_tokens']:.3f} covers the whole "
+                f"{TRADING['gas_limit']:,} limit (${worst:.3f}) + min net; gross $1.40 -> blocked (would revert)")
+    finally:
+        restore(saved)
+
+
+def t20_onchain_setup_check_blocks_live():
+    """LIVE never sends unless mainnet confirms the setup: no recent check, contract missing, pool not allow-listed
+    or not enough BNB for the gas limit -> 'setup incomplete'. Everything confirmed -> sent."""
+    fb = FakeBuilder({"jsonrpc": "2.0", "id": 1, "result": "0xbundle"})
+    ex, conn, saved = executor("LIVE", True, builder_url=fb.url)
+    try:
+        cases = {"no check yet": None,
+                 "stale check": chain_ok(at=time.time() - 3600),
+                 "not deployed": chain_ok(missing=["contract not deployed at ARB_CONTRACT"], allowed=set()),
+                 "pool not allow-listed": chain_ok(allowed={"0x" + "22" * 20}),
+                 "no BNB": chain_ok(balance=0)}
+        for name, state in cases.items():
+            ex.chain = state
+            o = opp()
+            o["trigger"]["endpoint"] = fb.url
+            ex.handle(conn, o)
+            r = conn.execute("SELECT * FROM live_trades ORDER BY id DESC").fetchone()
+            assert r["sent"] == 0 and r["dispatch"] == "not sent: setup incomplete", (name, dict(r))
+        assert fb.got == [], "sent with an incomplete on-chain setup"
+        ex.chain = chain_ok()
+        o = opp()
+        o["trigger"]["endpoint"] = fb.url
+        ex.handle(conn, o)
+        assert len(fb.got) == 1, "not sent although the setup is complete"
+        return f"{', '.join(cases)} -> not sent; all confirmed -> sent"
+    finally:
+        fb.close()
+        restore(saved)
+
+
+def t21_reconcile_counts_the_bid_once():
+    """Free route: the receipt's gas fee already includes the bid - reconcile must not subtract it again."""
+    ex, conn, saved = executor("LIVE", True)
+    try:
+        TRADING["contract"] = "0x" + "44" * 20
+        profit_wei, gas_used, price = int(1.0e18), 250_000, 4 * 10 ** 9          # profit 1 USDT; fee 0.001 BNB
+        data = encode(["uint256", "address", "uint256", "uint256"], [300, "0x" + "55" * 20, 1, profit_wei]).hex()
+
+        class R(StubRpc):
+            def call(self, method, params, **k):
+                if method == "eth_blockNumber":
+                    return hex(1000)
+                if method == "eth_getTransactionReceipt":
+                    return {"status": "0x1", "gasUsed": hex(gas_used), "effectiveGasPrice": hex(price),
+                            "logs": [{"address": TRADING["contract"], "topics": [lx.EXECUTED_V2], "data": "0x" + data}]}
+                return super().call(method, params, **k)
+        ex.rpc = R()
+        plan = {"bid": list(lx.NO_BID)}                                           # free route: no proxyBid value
+        conn.execute("INSERT INTO live_trades (status, signed_tx_hash, max_block, trade_usd, amount_in, bid_usd, "
+                     "bnb_usd, token_in, plan_json) VALUES ('sent', '0xab', 900, 300, 300, 0.5, 600, 'USDT', ?)",
+                     (json.dumps(plan),))
+        ex.reconcile(conn)
+        r = conn.execute("SELECT status, actual_net_usd FROM live_trades").fetchone()
+        want = 1.0 - gas_used * price / 1e18 * 600                                 # 1 - 0.60 = 0.40
+        assert r["status"] == "landed" and abs(r["actual_net_usd"] - want) < 1e-9, (dict(r), want)
+        return f"profit $1.00 - fee paid $0.60 (gas incl. bid) = ${r['actual_net_usd']:.2f}; bid not subtracted twice"
+    finally:
+        restore(saved)
+
+
+def t22_builder_rejection_is_not_a_failure():
+    """A builder that answers with an error (e.g. 'nonce too low' for the TRIGGER's sender - it was already mined)
+    took nothing on chain: recorded as 'rejected', never counted towards the kill switch."""
+    fb = FakeBuilder({"jsonrpc": "2.0", "id": 1,
+                      "error": {"code": -38000, "message": "nonce too low: address 0x650b971A75064140d68457d838"}})
+    ex, conn, saved = executor("LIVE", True, builder_url=fb.url)
+    try:
+        n = TRADING["max_consecutive_failures"] + 2
+        for _ in range(n):
+            o = opp()
+            o["trigger"]["endpoint"] = fb.url
+            ex.handle(conn, o)
+        rows = conn.execute("SELECT status, sent, dispatch FROM live_trades").fetchall()
+        assert len(fb.got) == n and all(r["status"] == "rejected" and r["sent"] == 0 for r in rows), \
+            [dict(r) for r in rows]
+        assert ex.failures_in_row(conn) == 0 and not risk.kill_active(TRADING), "rejections tripped the kill switch"
+        return f"{n} builder rejections -> status 'rejected', failures in a row 0, kill switch off"
+    finally:
+        fb.close()
+        if risk.kill_active(TRADING):
+            os.remove(TRADING["kill_file"])
+        restore(saved)
+
+
+class CPPools(StubPools):
+    """StubPools with constant-product pricing, so S6's route_profit can re-price a trade at another size."""
+
+    def swap(self, i, st, tin, amount):
+        tout = "WBNB" if tin == "USDT" else "USDT"
+        a = amount * (1 - self.pools[i]["fee"])
+        return st["r"][tout] * a / (st["r"][tin] + a)
+
+    def spot(self, i, st, tin):
+        tout = "WBNB" if tin == "USDT" else "USDT"
+        return st["r"][tout] / st["r"][tin]
+
+
+def big_opp(size):
+    """WBNB cheaper on pool 0 (588 USDT) than pool 1 (606 USDT); the best size is far above $500."""
+    o = opp(gross=40.0, size=size)
+    o["gap"]["exec"].update(state_a={"r": {"USDT": 1_000_000.0, "WBNB": 1_700.0}},
+                            state_b={"r": {"USDT": 1_000_000.0, "WBNB": 1_650.0}})
+    return o
+
+
+def t23_oversized_trade_is_capped_not_rejected():
+    """Best size above max_trade_usd -> traded at the cap, re-priced with the same maths (not rejected); a large trade
+    gets the large gas limit with bid gas units scaled by the same ratio."""
+    from s4_dex import route_profit
+    ex, conn, saved = executor("PAPER", False)
+    try:
+        ex.pools = CPPools()
+        TRADING.update(max_trade_usd=500)
+        p = ex.plan(conn, big_opp(5000.0), time.time())
+        e = big_opp(5000.0)["gap"]["exec"]
+        want = route_profit(ex.pools, 0, e["state_a"], 1, e["state_b"], "USDT", "WBNB", p["amount_in"])
+        assert p["capped_from_usd"] == 5000.0 and 499 <= p["trade_usd"] <= 500, (p["capped_from_usd"], p["trade_usd"])
+        assert abs(p["gross_usd"] - want) < 1e-9 and p["would_trade"], (p["gross_usd"], want, p["trade_reasons"])
+        assert p["gas_limit"] == TRADING["gas_limit"], p["gas_limit"]
+        small = ex.plan(conn, opp(size=300.0), time.time())                         # within the cap: untouched
+        assert small["capped_from_usd"] is None and small["trade_usd"] == 300.0
+        TRADING.update(max_trade_usd=5000)
+        TRADING["contract"] = "0x" + "44" * 20
+        big = ex.plan(conn, public_opp(gross=40.0) | {"gap": dict(big_opp(3000.0)["gap"])}, time.time())
+        limit, units = lx.gas_for(3000.0)
+        assert big["gas_limit"] == TRADING["gas_limit_large"] == limit and big["capped_from_usd"] is None
+        assert units == int(limit * TRADING["bid_gas_units"] / TRADING["gas_limit"])
+        bid_wei = int(min(big["bid_usd"] / 600.0, TRADING["max_bid_bnb"]) * 1e18)
+        assert big["gas_price_wei"] == max(int(TRADING["gas_price_gwei"] * 1e9), bid_wei // units)
+        return (f"$5,000 best size -> traded at ${p['trade_usd']:.0f} (gross ${p['gross_usd']:.2f} re-priced, "
+                f"would trade); $3,000 trade -> gas limit {limit:,}, bid over {units:,} gas")
+    finally:
+        restore(saved)
+
+
 TESTS = [t01_defaults_never_send, t02_everything_allowed_sends, t03_each_limit_blocks,
          t04_switches_block_but_trade_is_judged, t05_kill_switch, t06_bid_is_counted,
          t07_paper_builds_everything_never_sends, t08_live_without_builder_never_sends, t09_non_flash_leg_a_blocked,
          t10_min_profit_covers_gas_and_bid, t11_blockrazor_request_format, t12_live_end_to_end_with_fake_builder,
          t13_paper_vs_live_equivalence, t14_broadcast_guard, t15_only_approved_files_can_send,
          t16_streams_and_builder_from_config, t17_outcome_of_pending_opportunity,
-         t18_landing_check_starts_when_trigger_is_mined]
+         t18_landing_check_starts_when_trigger_is_mined, t19_free_route_pays_the_planned_bid,
+         t20_onchain_setup_check_blocks_live, t21_reconcile_counts_the_bid_once,
+         t22_builder_rejection_is_not_a_failure, t23_oversized_trade_is_capped_not_rejected]
 
 
 def main():

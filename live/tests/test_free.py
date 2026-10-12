@@ -137,8 +137,8 @@ def t6_executor_free_route_paper_vs_live():
                 tl.restore(saved)
         pp, lp = plans["PAPER"][0], plans["LIVE"][0]
         assert pp["builder"] == "blockrazor_free" and pp["bid_method"] == "gas price"
-        bid_wei = int(min(pp["bid_usd"] / pp["bnb_usd"], 0.01) * 1e18)
-        assert pp["gas_price_wei"] == max(int(0.1e9), bid_wei // 1_000_000), pp["gas_price_wei"]
+        bid_wei = int(min(pp["bid_usd"] / pp["bnb_usd"], tl.TRADING["max_bid_bnb"]) * 1e18)
+        assert pp["gas_price_wei"] == max(int(0.1e9), bid_wei // tl.TRADING["bid_gas_units"]), pp["gas_price_wei"]
         assert all(pp[f] == lp[f] for f in pp if not f.startswith("_")) and pp["_request"] == lp["_request"]
         assert plans["PAPER"][1][1] == "would trade" and plans["LIVE"][1][1] == "sent"
         sent = {k: v for k, v in fb.got[0].items() if k != "_auth"}

@@ -25,6 +25,8 @@ from live import broadcast, builders, risk
 from paper import arb
 
 NONCE_EVERY_S = 3   # same in PAPER and LIVE; 1 s doubled the free node's rate-limit errors (shared with the tracker)
+CHAIN_EVERY_S = 30  # on-chain setup check (contract code, roles, pause, allow-listed pools, executor BNB)
+CHAIN_STALE_S = 120
 log = get_logger("live_exec")
 
 SCHEMA = """
@@ -68,6 +70,15 @@ def parse_executed_v2(receipt, contract):
     return None
 
 
+def gas_for(trade_usd):
+    """(gas limit, bid gas units) for a trade of this size. Large trades cross more v3 price levels and need a bigger
+    limit; the bid gas units scale with it so the bid share and minProfit's worst case (whole limit) stay the same."""
+    if trade_usd > CFG["large_trade_usd"]:
+        limit = CFG["gas_limit_large"]
+        return limit, int(limit * CFG["bid_gas_units"] / CFG["gas_limit"])
+    return CFG["gas_limit"], CFG["bid_gas_units"]
+
+
 def opp_id(opp):
     key = f"{opp.get('block')}|{opp.get('tx_index')}|{opp.get('tx_hash')}|{opp['gap']['route']}"
     return hashlib.sha256(key.encode()).hexdigest()[:16]
@@ -90,6 +101,7 @@ class LiveExecutor:
         self.rpc = None
         self.builders = builders.configured(self.builder_urls(), CFG["builder_token"])
         self.nonce, self.nonce_at = None, 0.0
+        self.chain = None                  # last on-chain setup check (chain_check), refreshed off the hot path
         self.observed_at = 0.0
         self.sim = None                    # live.simulate.Simulator, set in main() when anvil is available
         self.stats = {"seen": 0, "would_trade": 0, "sent": 0}
@@ -115,6 +127,45 @@ class LiveExecutor:
         if self.wallet is None:
             miss.append("executor key (EXECUTOR_KEYSTORE)")
         return miss
+
+    def chain_check(self):
+        """What mainnet says about the setup - read off the hot path (nonce thread). The contract must be deployed at
+        ARB_CONTRACT with this server's key as executor and ARB_OWNER as owner, and not paused."""
+        if not CFG["contract"] or self.wallet is None:
+            return
+        c, me = to_checksum_address(CFG["contract"]), self.wallet.address
+        miss, allowed = [], set()
+        if self.rpc.call("eth_getCode", [c, "latest"]) in ("0x", "0x0", "", None):
+            miss.append(f"contract not deployed at ARB_CONTRACT {c}")
+        else:
+            word = lambda sig: self.rpc.call("eth_call", [{"to": c, "data": selector(sig)}, "latest"])   # noqa: E731
+            if ("0x" + word("executor()")[-40:]).lower() != me.lower():
+                miss.append(f"contract executor is not this server's key {me}")
+            if CFG["owner"] and ("0x" + word("owner()")[-40:]).lower() != CFG["owner"].lower():
+                miss.append(f"contract owner is not ARB_OWNER {CFG['owner']}")
+            if int(word("paused()"), 16):
+                miss.append("contract is paused")
+            pairs = [p["pair"] for p in self.pools.pools]
+            res = self.rpc.batch([("eth_call", [{"to": c, "data": selector("allowedPool(address)")
+                                                 + encode(["address"], [a]).hex()}, "latest"]) for a in pairs])
+            allowed = {a.lower() for a, r in zip(pairs, res) if r and int(r, 16) == 1}
+        bal = int(self.rpc.call("eth_getBalance", [me, "latest"]), 16)
+        self.chain = {"missing": miss, "allowed": allowed, "balance": bal, "at": time.time()}
+
+    def chain_missing(self, pools, need_wei):
+        """Setup problems mainnet would hit for THIS trade (empty = LIVE could send it). Fails closed: no recent
+        on-chain check counts as missing."""
+        if not CFG["contract"] or self.wallet is None:
+            return []                                  # already reported by setup_missing()
+        c = self.chain
+        if c is None or time.time() - c["at"] > CHAIN_STALE_S:
+            return ["recent on-chain setup check"]
+        out = list(c["missing"])
+        if not out:
+            out += [f"allow-listed pool {p['pair']}" for p in pools if p["pair"].lower() not in c["allowed"]]
+        if c["balance"] < need_wei:
+            out.append(f"executor BNB: has {c['balance'] / 1e18:.6f}, needs {need_wei / 1e18:.6f} (gas limit x price)")
+        return out
 
     @staticmethod
     def migrate(conn):
@@ -166,9 +217,33 @@ class LiveExecutor:
             heartbeat(conn, "live_exec", f"{CFG['mode']}: {self.stats['seen']} seen, "
                                          f"{self.stats['would_trade']} would trade, {self.stats['sent']} sent")
 
+    def cap_size(self, opp):
+        """An opportunity whose best size is above max_trade_usd is traded AT the cap instead of rejected: profit is
+        concave in size, so below the optimum the largest allowed size is the best one. Re-priced with the same S6
+        maths on the state it was detected on. Unchanged if within the cap or not priceable at the cap."""
+        g = opp["gap"]
+        e = g["exec"]
+        cap = CFG["max_trade_usd"]
+        if g["input_usd"] <= cap or not e.get("x_usd") or not e.get("state_a") or not e.get("state_b"):
+            return opp
+        from s4_dex import route_profit
+        ia, ib, x, y = e["ia"], e["ib"], e["x"], e["y"]
+        amt = cap * 0.999 / e["x_usd"]                   # just under the cap (rounding)
+        prof = route_profit(self.pools, ia, e["state_a"], ib, e["state_b"], x, y, amt)
+        mid = self.pools.swap(ia, e["state_a"], x, amt)
+        if prof is None or mid is None or prof <= 0:
+            return opp
+        pa, pb = self.pools.pools[ia], self.pools.pools[ib]
+        gross = prof * e["x_usd"]
+        ex = dict(e, amount_in=amt, mid_out=mid, amount_out=amt + prof,
+                  fees_usd=(amt * pa["fee"] + mid * pb["fee"] * self.pools.spot(ib, e["state_b"], y)) * e["x_usd"])
+        gap = dict(g, input_usd=amt * e["x_usd"], gross_usd=gross, net_usd=gross - e["gas_usd"], exec=ex)
+        return dict(opp, gap=gap, capped_from_usd=g["input_usd"])
+
     # ------------------------------------------------------------------------------------------ the production path
     def plan(self, conn, opp, now):
         """Everything LIVE does before the final send. Must not depend on TRADING_MODE / TRADING_ENABLED."""
+        opp = self.cap_size(opp)
         g, e = opp["gap"], opp["gap"]["exec"]
         pa, pb = self.pools.pools[e["ia"]], self.pools.pools[e["ib"]]
         extra = []
@@ -179,19 +254,26 @@ class LiveExecutor:
         setup = self.setup_missing() + (["builder adapter"] if trig.get("hash") and builder is None else [])
         d = risk.decide(opp, CFG, now, self.daily_loss(conn), self.failures_in_row(conn), setup, extra)
         dec, x, y = self.pools.dec, e["x"], e["y"]
-        min_profit_usd = d.numbers["gas_usd"] + d.numbers["bid_usd"] + CFG["min_net_profit_usd"]
-        min_profit = int(min_profit_usd / e["x_usd"] * 10 ** dec[x])
         target = opp.get("target_block", opp["block"] + 1)
         window = CFG["public_deadline_blocks"] if trig.get("source") == "public" else CFG["deadline_blocks"]
         max_block = min(target + window - 1, opp.get("max_block", target + window))
         bid, gas_price = NO_BID, int(CFG["gas_price_gwei"] * 1e9)
+        gas_limit, bid_gas_units = gas_for(g["input_usd"])
         bid_wei = int(min(d.numbers["bid_usd"] / e["bnb_usd"], CFG["max_bid_bnb"]) * 1e18) if e["bnb_usd"] else 0
         if trig.get("proxy_bid"):                      # paid private stream: bid paid inside the contract (proxyBid)
             bid = (trig["proxy_bid"], trig["refund_address"], int(trig["refund_cfg"]), bid_wei)
         elif trig.get("source") == "public":           # free route: builder paid through our gas price
-            # spread the bid over a CONSERVATIVE gas figure: total paid (gas used x price) never exceeds the planned
-            # bid for any trade up to bid_gas_units gas (large trades were seen using ~1M); smaller trades bid less
-            gas_price = max(gas_price, bid_wei // CFG["bid_gas_units"])
+            # spread the bid over the gas a trade really uses (bid_gas_units): the builder gets ~the planned bid
+            gas_price = max(gas_price, bid_wei // bid_gas_units)
+        # minProfit covers the MOST this transaction can pay - the whole gas limit at our gas price plus any proxyBid -
+        # so a trade that lands can never lose money, whatever gas it uses
+        max_paid_usd = (gas_limit * gas_price + bid[3]) / 1e18 * e["bnb_usd"]
+        min_profit_usd = max(d.numbers["gas_usd"] + d.numbers["bid_usd"], max_paid_usd) + CFG["min_net_profit_usd"]
+        min_profit = int(min_profit_usd / e["x_usd"] * 10 ** dec[x])
+        if min_profit_usd > g["gross_usd"] and d.would_trade:    # the contract would revert: never send it
+            d.trade_reasons.append(f"minProfit ${min_profit_usd:.3f} > predicted gross ${g['gross_usd']:.3f}")
+            d.would_trade = d.send = False
+        setup = setup + self.chain_missing((pa, pb), gas_limit * gas_price)
         p = {"strategy": "S6", "opp_id": opp_id(opp), "source": "pending" if trig.get("hash") else "post-block",
              "detected_at": opp["detected_at"], "planned_at": now, "block": opp["block"],
              "tx_index": opp["tx_index"], "trigger_hash": opp["tx_hash"], "target_block": target,
@@ -211,7 +293,8 @@ class LiveExecutor:
              "trigger_source": trig.get("source") if trig.get("hash") else None,
              "bid_method": "proxyBid in contract" if trig.get("proxy_bid") else (
                  "gas price" if trig.get("source") == "public" else None),
-             "nonce": None, "gas_price_wei": gas_price, "gas_limit": CFG["gas_limit"],
+             "nonce": None, "gas_price_wei": gas_price, "gas_limit": gas_limit, "max_paid_usd": max_paid_usd,
+             "capped_from_usd": opp.get("capped_from_usd"),
              "calldata": None, "raw_tx": None, "tx_hash": None, "builder": None, "request": None}
         if self.wallet is not None and CFG["contract"]:
             p["calldata"] = execute_v2_data(DEX["tokens"][x], p["amount_in_raw"], arb.leg(pa), arb.leg(pb),
@@ -253,6 +336,12 @@ class LiveExecutor:
             return "LIVE: sent", "sent", f"{b.name}:{bundle_id}"
         except broadcast.BroadcastRefused as e:
             return f"not sent: {e}", "would trade", ""
+        except builders.BuilderError as e:
+            # the builder answered and refused the bundle (e.g. the trigger was already mined: "nonce too low" for
+            # ITS sender) - nothing reached the chain and nothing was paid: a lost race, not a failed trade, so it
+            # does not count towards the kill switch (failures_in_row)
+            log.info("builder %s rejected the bundle: %s", b.name, e)
+            return f"LIVE: rejected by builder ({str(e)[:80]})", "rejected", ""
         except Exception as e:
             log.warning("builder %s rejected the bundle: %s", b.name, e)
             return f"LIVE: send failed ({str(e)[:80]})", "send failed", ""
@@ -330,13 +419,21 @@ class LiveExecutor:
                 self.refresh_nonce()
             except Exception as e:
                 log.warning("nonce refresh: %s", e)
+            if self.chain is None or time.time() - self.chain["at"] >= CHAIN_EVERY_S:
+                try:
+                    before = self.chain and self.chain["missing"]
+                    self.chain_check()
+                    if self.chain and self.chain["missing"] != before:      # log changes only
+                        log.info("on-chain setup: %s", "; ".join(self.chain["missing"]) or "OK")
+                except Exception as e:
+                    log.warning("on-chain setup check: %s", e)
             time.sleep(NONCE_EVERY_S)
 
     def reconcile(self, conn):
         """After a sent bundle's deadline: did our transaction land, and what did it really make?
         not included = lost the race (costs nothing); landed = profit from the Executed event minus gas and bid;
         failed = landed but reverted or lost money (should be impossible with bundles - counts towards the kill switch)."""
-        rows = conn.execute("SELECT id, signed_tx_hash, max_block, trade_usd, amount_in, bid_usd, bnb_usd, token_in "
+        rows = conn.execute("SELECT id, signed_tx_hash, max_block, trade_usd, amount_in, bnb_usd, token_in, plan_json "
                             "FROM live_trades WHERE status='sent'").fetchall()
         if not rows:
             return
@@ -352,7 +449,10 @@ class LiveExecutor:
                 x_usd = r["trade_usd"] / r["amount_in"] if r["amount_in"] else 0
                 gas_usd = int(rc["gasUsed"], 16) * int(rc.get("effectiveGasPrice", "0x0"), 16) / 1e18 * r["bnb_usd"]
                 profit = ev[3] / 10 ** self.pools.dec[r["token_in"]] * x_usd if ev else 0.0
-                net = profit - gas_usd - (r["bid_usd"] if ev else 0.0)
+                # gas_usd is what the receipt really paid - on the free route that already includes the bid (gas
+                # price); only a proxyBid paid inside the contract (plan bid value) comes on top
+                paid_bid = int((json.loads(r["plan_json"] or "{}").get("bid") or NO_BID)[3]) / 1e18 * r["bnb_usd"]
+                net = profit - gas_usd - (paid_bid if ev else 0.0)
                 status = "landed" if ev and net >= 0 else "failed"
             conn.execute("UPDATE live_trades SET status=?, actual_net_usd=? WHERE id=?", (status, net, r["id"]))
             conn.commit()

@@ -113,11 +113,18 @@ TRADING = {
     "stream_state": os.environ.get("BLOCKRAZOR_STATE", "true").lower() == "true",   # ask for storage changes
     "stream_token": os.environ.get("BLOCKRAZOR_TOKEN", ""),
     "gas_price_gwei": float(os.environ.get("GAS_PRICE_GWEI", 0.1)),   # BlockRazor: bundle avg must be >= 0.1 gwei
-    # gas LIMIT of our transaction (only gas USED is paid). Large trades cross many v3 price levels: a PAPER rehearsal
-    # of a $107k trade ran out of gas at 600k; fork tests of very large trades used up to 3.2M.
-    "gas_limit": int(os.environ.get("GAS_LIMIT", 4_000_000)),
-    # free route pays the builder via gas price = bid / bid_gas_units: never pays more than the bid up to this much gas
-    "bid_gas_units": int(os.environ.get("BID_GAS_UNITS", 1_000_000)),
+    # gas LIMIT of our transaction (only gas USED is paid). Trades up to max_trade_usd ($500) used 237k-254k on the
+    # fork (12 Oct); out of gas = revert = bundle dropped (costs nothing). The executor must hold gas_limit x gas price
+    # or the builder rejects the bundle, and minProfit covers paying the whole limit (executor.plan) - so keep it tight.
+    # Raise it together with max_trade_usd (a $107k rehearsal ran out at 600k; very large trades used up to 3.2M).
+    "gas_limit": int(os.environ.get("GAS_LIMIT", 350_000)),
+    # free route pays the builder via gas price = bid / bid_gas_units: set to the gas a trade really uses, so the
+    # builder receives ~the planned bid (1M here paid only ~7% of gross on 12 Oct instead of the planned 50%)
+    "bid_gas_units": int(os.environ.get("BID_GAS_UNITS", 250_000)),
+    # trades above large_trade_usd cross more v3 price levels (a $8.4k trade ran out of gas at 350k, 12 Oct): they
+    # get gas_limit_large, and their bid gas units scale by the same ratio (executor.gas_for)
+    "large_trade_usd": float(os.environ.get("LARGE_TRADE_USD", 1000)),
+    "gas_limit_large": int(os.environ.get("GAS_LIMIT_LARGE", 700_000)),
     "max_bid_bnb": float(os.environ.get("MAX_BID_BNB", 0.01)),       # per-trade bid cap (the contract has its own)
 }
 
