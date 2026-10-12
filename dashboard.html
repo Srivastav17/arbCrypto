@@ -391,6 +391,10 @@ async function load() {
     ["At real landing block", (s6n.land || []).map(([k, n]) => `${n}× ${esc(k)}`).join("<br>") || "–"],
     ["Succeeded & no other bot took it", s6n.untaken || 0],
     ["Paper profit if we won every race", `${money(s6n.paper_any || 0)} (${s6n.paper_any_n || 0})`],
+    ["Taken by another bot: our bid would beat its builder payment",
+     s6n.rival_traced ? `${s6n.rival_outbid}/${s6n.rival_traced} traced` :
+       ((s6n.rival_checks || []).map(([k, n]) => `${n}× ${esc(k)}`).join("<br>") || "–")],
+    ["Paper profit: untaken + those we'd outbid", `${money(s6n.paper_outbid || 0)} (${s6n.paper_outbid_n || 0})`],
     ["On-chain outcomes", (s6n.outcomes || []).map(([k, n]) => `${n}× ${esc(k)}`).join("<br>") || "–"]]);
   table("tf1", [["Feed", r => esc(r.name)], ["Pending msgs", r => (r.msgs || 0).toLocaleString(), "num"],
     ["First seen", r => (r.firsts || 0).toLocaleString(), "num"], ["Only this feed", r => (r.only || 0).toLocaleString(), "num"],

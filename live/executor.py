@@ -42,7 +42,10 @@ NEW_COLUMNS = (("opp_id", "TEXT"), ("source", "TEXT"), ("dispatch", "TEXT"), ("p
                ("sim_profit_tokens", "REAL"), ("sim_net_usd", "REAL"), ("sim_latency_s", "REAL"),
                ("outcome", "TEXT"), ("outcome_detail", "TEXT"),
                ("land_status", "TEXT"), ("land_reason", "TEXT"), ("land_gas_used", "INTEGER"),
-               ("land_profit_tokens", "REAL"), ("land_net_usd", "REAL"))
+               ("land_profit_tokens", "REAL"), ("land_net_usd", "REAL"),
+               # the bot that took the gap: what it paid the builders (traced on a local fork) vs our bid
+               ("rival_tx", "TEXT"), ("rival_status", "TEXT"), ("rival_reason", "TEXT"), ("rival_pay_bnb", "REAL"),
+               ("rival_kept_bnb", "REAL"), ("our_bid_bnb", "REAL"), ("outbid", "INTEGER"))
 
 BID = "(address,address,uint256,uint256)"     # target (proxyBid contract), refundAddress, refundCfg, value (wei)
 NO_BID = ("0x" + "0" * 40, "0x" + "0" * 40, 0, 0)
@@ -375,6 +378,7 @@ class LiveExecutor:
                 continue                                # the 3 transactions after it may not be visible yet
             if not rc and head <= r["max_block"] + 2:
                 continue                                # still pending, deadline not passed
+            rival = None
             if not rc:
                 outcome, detail = "trigger not included", f"by block {r['max_block']}"
             else:
@@ -389,6 +393,7 @@ class LiveExecutor:
                     if rk and pools & {lg["address"].lower() for lg in rk.get("logs", [])}:
                         outcome = "taken by another bot"
                         detail = f"block {blk}: trigger tx {idx}, taken {k} tx later by {rk['from']} via {rk['to']}"
+                        rival = (idx + k, h)
                         break
             conn.execute("UPDATE live_trades SET outcome=?, outcome_detail=? WHERE id=?", (outcome, detail, r["id"]))
             if rc:
@@ -398,6 +403,9 @@ class LiveExecutor:
                                  (f"trigger landed in block {blk}, our bundle was valid until {p['max_block']}", r["id"]))
                 elif self.sim is not None and p.get("raw_tx"):
                     self.sim.submit_landing(r["id"], p, blk, idx)
+                if rival and self.sim is not None:     # would our bid have beaten the bot that took it?
+                    conn.execute("UPDATE live_trades SET rival_tx=? WHERE id=?", (rival[1], r["id"]))
+                    self.sim.submit_rival(r["id"], p, blk, *rival)
             conn.commit()
 
     # ---- limits read from what actually happened ----

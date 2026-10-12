@@ -236,6 +236,9 @@ def free_pipeline(c):
         paper_rows = [r for r in rows if r.get("land_status") == "SUCCEEDED"]
         untaken_rows = [r for r in paper_rows if r.get("outcome") != "taken by another bot"]
         untaken = len(untaken_rows)
+        # taken by another bot, but our bid (+gas) beat everything that bot paid the builders (traced on a fork)
+        outbid_rows = [r for r in paper_rows if r.get("outcome") == "taken by another bot" and r.get("outbid") == 1]
+        traced = [r for r in rows if r.get("rival_status") == "TRACED"]
         out["s6"] = {"opps": len(rows), "would_trade": sum(r["would_trade"] for r in rows),
                      "still_open": len(still), "checked": sum(1 for p in plans if p.get("still_open_at_ready") is not None),
                      "lat_p50": lat[len(lat) // 2] if lat else None, "lat_p90": lat[int(0.9 * (len(lat) - 1))] if lat else None,
@@ -243,6 +246,10 @@ def free_pipeline(c):
                      "theoretical": sum(r["gross_usd"] - r["gas_usd"] for r in rows),
                      "paper": sum(r.get("land_net_usd") or 0 for r in untaken_rows), "paper_n": untaken,
                      "paper_any": sum(r.get("land_net_usd") or 0 for r in paper_rows), "paper_any_n": len(paper_rows),
+                     "rival_traced": len(traced), "rival_outbid": sum(r["outbid"] or 0 for r in traced),
+                     "rival_checks": Counter(r["rival_status"] for r in rows if r.get("rival_status")).most_common(),
+                     "paper_outbid": sum(r.get("land_net_usd") or 0 for r in untaken_rows + outbid_rows),
+                     "paper_outbid_n": untaken + len(outbid_rows),
                      "land": Counter(r.get("land_status") or "not yet checked" for r in rows).most_common(),
                      "sim": Counter(r.get("sim_status") or "not run" for r in rows).most_common()}
         out["recent"] = [{"ts": r["ts"], "route": r["route"], "trade_usd": r["trade_usd"], "gross_usd": r["gross_usd"],

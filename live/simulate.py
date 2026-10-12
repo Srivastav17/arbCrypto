@@ -27,7 +27,7 @@ from eth_utils import keccak, to_checksum_address
 
 import s4_dex as s4
 from common import Rpc, db, get_logger
-from config import PAPER, TRADING as CFG
+from config import DEX, PAPER, TRADING as CFG
 from live import deploy
 from live.executor import parse_executed_v2
 from paper import arb
@@ -37,6 +37,8 @@ log = get_logger("live_sim")
 PORT = 8549                     # paper executor 8546, tests 8547, diagnostics 8548
 PLACEHOLDER_OWNER = "0x000000000000000000000000000000000000dEaD"
 SWAP_TOPICS = {s4.SYNC, s4.UNI_SWAP, s4.PCS_SWAP}
+WBNB = DEX["tokens"]["WBNB"].lower()
+TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a116628f55a4df523b3ef"
 
 
 def create_address(sender, nonce):
@@ -70,6 +72,13 @@ class Simulator:
         except queue.Full:
             log.warning("simulation queue full - landing check %s skipped", plan["opp_id"])
 
+    def submit_rival(self, row_id, plan, block, tx_index, tx_hash):
+        """Trace the transaction that took the gap: what did it pay the builders, and did our bid beat it?"""
+        try:
+            self.q.put_nowait(("rival", row_id, plan, {"block": block, "tx_index": tx_index, "hash": tx_hash}))
+        except queue.Full:
+            log.warning("simulation queue full - competitor check %s skipped", plan["opp_id"])
+
     def submit(self, row_id, plan, opp):
         try:
             self.q.put_nowait(("ready", row_id, plan, opp))
@@ -81,6 +90,18 @@ class Simulator:
         while True:
             kind, row_id, plan, opp = self.q.get()
             t0 = time.time()
+            if kind == "rival":
+                try:
+                    res = self.rival(plan, opp)
+                except Exception as e:
+                    res = {"status": "ERROR", "reason": str(e)[:200]}
+                conn.execute("UPDATE live_trades SET rival_status=?, rival_reason=?, rival_pay_bnb=?, rival_kept_bnb=?, "
+                             "our_bid_bnb=?, outbid=? WHERE id=?",
+                             (res["status"], res.get("reason", ""), res.get("pay"), res.get("kept"),
+                              plan["bid"][3] / 1e18 + plan["gas_usd"] / plan["bnb_usd"], res.get("outbid"), row_id))
+                conn.commit()
+                log.info("RIVAL %s %s: %s %s", plan["opp_id"], plan["route"], res["status"], res.get("reason", ""))
+                continue
             try:
                 if kind == "landing":
                     res = self.simulate(dict(plan, source="post-block", block=opp["block"],
@@ -187,6 +208,59 @@ class Simulator:
                 why = arb.revert_reason(fork, p["executor"], p["contract"], p["calldata"])
             return {"status": "REVERTED", "reason": "; ".join([why] + notes), "gas_used": gas_used,
                     "net_usd": -gas_usd}
+
+    def rival(self, p, at):
+        """Replay the block up to the transaction that took the gap, trace it on the fork, and sum the BNB it paid
+        to third parties (the builders' payment addresses): not to itself, its contract, WBNB (wrapping) or any
+        contract whose events it touched (pools, tokens). Our bid wins only if it is larger."""
+        head = int(self.rpc.call("eth_blockNumber", []), 16)
+        if head - (at["block"] - 1) > PAPER["max_state_age_blocks"]:
+            return {"status": "NOT REPRODUCIBLE", "reason": f"block {at['block'] - 1} is {head - at['block'] + 1} blocks old"}
+        block = self.rpc.call("eth_getBlockByNumber", [hex(at["block"]), False])
+        notes = []
+        hashes = self.needed_before(dict(p, block=at["block"], tx_index=at["tx_index"]), block["transactions"], notes)
+        raws = self.rpc.batch([("eth_getRawTransactionByHash", [h]) for h in hashes])
+        if any(not r for r in raws):
+            return {"status": "NOT REPRODUCIBLE", "reason": "raw transaction unavailable"}
+        with self.open_fork(at["block"] - 1) as fork:
+            fork.rpc("evm_setAutomine", [False])
+            fork.rpc("evm_setNextBlockTimestamp", [int(block["timestamp"], 16)])
+            fork.rpc("anvil_setCoinbase", [block["miner"]])
+            fork.prepare_block_building()
+            try:
+                sent = [fork.send_raw(r) for r in raws]
+                fork.rpc("evm_mine", [])
+                fork.rpc("evm_setAutomine", [True])
+                rc = fork.receipt(sent[-1], timeout=5)
+                trace = fork.rpc("debug_traceTransaction", [sent[-1], {"tracer": "callTracer"}])
+            except (RpcFailed, RuntimeError) as e:
+                return {"status": "NOT REPRODUCIBLE", "reason": f"replay failed: {e}"[:200]}
+        if int(rc["status"], 16) != 1:
+            return {"status": "NOT REPRODUCIBLE", "reason": "its transaction reverted on the fork"}
+        own = {trace["from"].lower(), (trace.get("to") or "").lower()}
+        skip = own | {WBNB} | {lg["address"].lower() for lg in rc["logs"]}
+        moves = []
+
+        def walk(c):
+            v = int(c.get("value") or "0x0", 16)
+            if v and c is not trace:
+                moves.append(((c.get("to") or "").lower(), v / 1e18))
+            for x in c.get("calls") or []:
+                walk(x)
+        walk(trace)
+        miner = block["miner"].lower()
+        wbnb_tip = sum(int(lg["data"], 16) / 1e18 for lg in rc["logs"]          # WBNB sent to the builder itself
+                       if lg["address"].lower() == WBNB and len(lg["topics"]) == 3 and lg["topics"][0] == TRANSFER
+                       and "0x" + lg["topics"][2][26:] == miner)
+        gas_fee = int(rc["gasUsed"], 16) * int(rc.get("effectiveGasPrice") or "0x0", 16) / 1e18   # goes to the builder
+        pay = sum(v for to, v in moves if to not in skip) + wbnb_tip + gas_fee
+        kept = sum(v for to, v in moves if to in own)
+        ours = p["bid"][3] / 1e18 + p["gas_usd"] / p["bnb_usd"]       # our bid + our gas fee, both to the builder
+        to = sorted({to[:10] for to, v in moves if to not in skip})
+        return {"status": "TRACED", "pay": pay, "kept": kept, "outbid": int(ours > pay),
+                "reason": f"paid {pay:.6f} BNB to {', '.join(to) or 'nobody'} (incl. gas {gas_fee:.6f}, WBNB "
+                          f"{wbnb_tip:.6f}; kept {kept:.6f}); our bid "
+                          f"{ours:.6f} -> {'we bid more' if ours > pay else 'it bid more'}; {'; '.join(notes)}"[:250]}
 
     def needed_before(self, p, txs, notes):
         """The block's transactions up to the trigger that the replay needs: those that touched our two pools or any
