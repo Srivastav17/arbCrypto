@@ -12,7 +12,7 @@ Treat it as a research question, not a trading bot: run every strategy in **pape
 
 ## What it covers
 
-Funding-rate arbitrage, cross-exchange spot arbitrage, DeFi liquidations (Venus) and DEX-to-DEX arbitrage on BSC, with a live dashboard, a SQLite results store and an on-chain fork simulator.
+Six strategies: funding-rate arbitrage, delta-neutral funding, cross-exchange spot arbitrage, DeFi liquidations (Venus), DEX-to-DEX arbitrage and on-chain route arbitrage on BSC. Includes a live dashboard, a SQLite results store and a local fork simulator for paper execution (never mainnet).
 
 Built solo: strategy design, data pipeline, dashboard and reporting.
 
@@ -21,7 +21,7 @@ Built solo: strategy design, data pipeline, dashboard and reporting.
 ## Technical README
 
 
-Paper-tests 4 strategies on **live public data**. No accounts, no API keys, no money.
+Paper-tests 6 strategies on **live public data** (the table lists the original four). No accounts, no API keys, no money.
 
 | # | Strategy | Data | What it records |
 |---|---|---|---|
