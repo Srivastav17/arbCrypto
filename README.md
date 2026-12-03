@@ -1,4 +1,25 @@
-# Arbitrage paper-trading bot
+# Crypto Arbitrage Lab
+
+> **Paper-trading research system: test arbitrage strategies on live market data before risking any capital.**
+
+## The problem
+
+Crypto arbitrage looks profitable on a screenshot and often isn't once fees, gas, latency and faster bots are counted. Most people only learn that after losing money.
+
+## The product call
+
+Treat it as a research question, not a trading bot: run every strategy in **paper mode on live public data** (no accounts, no keys, no money), and measure what survives. The report is built to be honest. It counts only clean trades, flags suspicious gaps, shows who actually wins each opportunity, and gives no monthly projection until there is enough data.
+
+## What it covers
+
+Funding-rate arbitrage, cross-exchange spot arbitrage, DeFi liquidations (Venus) and DEX-to-DEX arbitrage on BSC, with a live dashboard, a SQLite results store and an on-chain fork simulator.
+
+Built solo: strategy design, data pipeline, dashboard and reporting.
+
+---
+
+## Technical README
+
 
 Paper-tests 4 strategies on **live public data**. No accounts, no API keys, no money.
 
